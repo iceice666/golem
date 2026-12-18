@@ -109,7 +109,11 @@ fn start_node(dir: String, port: Int) -> process.Pid {
     <> dir
     <> "/token\"\nfolders = [\""
     <> dir
-    <> "/code\"]\n[claude]\ncommand = \""
+    <> "/code\"]\nrunner = [\""
+    <> here()
+    <> "/test/fake_runner.sh\"]\nkill_command = [\""
+    <> here()
+    <> "/test/fake_kill.sh\"]\n[claude]\ncommand = \""
     <> here()
     <> "/test/fake_claude.sh\"\npermission_mode = \"acceptEdits\"\ntools = [\"Read\", \"Edit\"]\n"
   let assert Ok(_) = simplifile.write(dir <> "/node.toml", config)
@@ -220,6 +224,15 @@ pub fn a_user_task_runs_on_the_node_and_ends_in_a_card_test() {
   assert string.contains(args, "--session-id")
   assert !string.contains(args, "--mcp-config")
   assert string.contains(read(env.dir <> "/fake/prompt-1.txt"), "整理 README")
+  // The program runs through the runner, and the kill command cleans up:
+  // everything when the node starts, the run's group when it ends.
+  assert string.starts_with(
+    read(env.dir <> "/fake/runner.txt"),
+    here() <> "/test/fake_claude.sh -p ",
+  )
+  let killed = read(env.dir <> "/fake/kill.txt")
+  assert string.starts_with(killed, "all\n")
+  assert string.contains(killed, "group ")
   // Every line is in the log; the result is an event.
   assert list.length(records(env.db, "WorkStep")) >= 3
   let assert [_] = records(env.db, "WorkEnded")

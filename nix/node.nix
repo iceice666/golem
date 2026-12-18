@@ -11,22 +11,24 @@
 #     folders = [ "/home/brian/code" ];
 #   };
 #
-# Then log in once as the node's user:
-#   sudo -u golem-node -H claude login
+# Then log in once as the sessions' user:
+#   sudo -u golem-session -H claude login
 #
-# The node runs as its own OS user. systemd makes the whole file system
-# read-only to it except its home and the folders. /home, /root and
+# The node runs as its own OS user, and the sessions as another one, through
+# sudo (see node-session.nix): a session cannot read the node's token or
+# signal the node, and the program that stops sessions runs as root, so they
+# cannot signal it either. Sessions start with no_new_privs (setpriv), so
+# setuid programs (su, crontab, sudo) give them nothing. systemd makes the
+# whole file system read-only to the node and its sessions except the two
+# homes and the folders. /home, /root and
 # /run/user are replaced by empty folders, with only the folders mounted
 # back in, so the people's own files cannot be read. The folders get an
-# ACL for that user. The token is passed as a systemd credential, so the
-# secret file can stay root's.
+# ACL for the sessions' user. The token is passed as a systemd credential:
+# only the node's user can read it. Sudo needs the unit without
+# NoNewPrivileges, so the settings that turn it on are left out.
 #
 # Known gaps (not yet handled):
-# - Sessions run as the node's own user, so a session can read the node's
-#   token (in /run/credentials) and kill the node. Someone who gets the
-#   token can connect in its place: the core then says the node connected
-#   from a new connection. The fix is a second user for the sessions.
-# - The node's home is writable (Claude keeps its login and sessions
+# - The sessions' home is writable (Claude keeps its login and sessions
 #   there), so a session can change ~/.bashrc, which every later session in
 #   every folder reads.
 # - A session can change what the next session in the same folder runs
@@ -34,6 +36,12 @@
 #   in that folder run those too. Give the node its own checkouts if that
 #   matters.
 # - Outside /home, files that others may read can be read.
+# - The sessions share the unit's TasksMax with the node: a session that
+#   uses them all keeps the node from starting the kill program until some
+#   end (the run's time limit still ends it on the core's side).
+# - Upgrading from a version that gave golem-node rwX on the folders leaves
+#   those ACL entries; remove them once (setfacl -R -x u:golem-node,
+#   -d -x).
 #
 # Not tested on a NixOS machine yet: written and evaluated on macOS.
 { config, lib, pkgs, ... }:
@@ -41,33 +49,87 @@
 let
   cfg = config.services.golem-node;
   credential = "/run/credentials/golem-node.service/token";
+  session = import ./node-session.nix {
+    inherit pkgs lib cfg;
+    pgrep = "${pkgs.procps}/bin/pgrep";
+    pkill = "${pkgs.procps}/bin/pkill";
+    ps = "${pkgs.procps}/bin/ps";
+    noNewPrivs = [ "${pkgs.util-linux}/bin/setpriv" "--no-new-privs" ];
+  };
+  sudo = "/run/wrappers/bin/sudo";
   configFile = import ./node-config.nix {
-    inherit pkgs cfg;
+    inherit pkgs cfg sudo session;
     tokenPath = credential;
   };
+  writable = [ cfg.home cfg.sessionHome ] ++ cfg.folders;
 in
 {
   options.services.golem-node = import ./node-options.nix { inherit lib pkgs; };
 
   config = lib.mkIf cfg.enable {
+    # The homes hold the logins and settings: a session that could write
+    # them through a folder could change every later session.
+    assertions = map
+      (h: {
+        assertion = !lib.any (f: h == f || lib.hasPrefix (lib.removeSuffix "/" f + "/") h) cfg.folders;
+        message = "services.golem-node.folders must not hold ${h}";
+      })
+      [ cfg.home cfg.sessionHome ]
+    ++ [{
+      # The node runs its two programs through sudo, as a user not in wheel.
+      assertion = !config.security.sudo.execWheelOnly;
+      message = "services.golem-node needs security.sudo.execWheelOnly = false";
+    }];
+
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.user;
       home = cfg.home;
       createHome = true;
-      shell = pkgs.bashInteractive;
     };
     users.groups.${cfg.user} = { };
+    users.users.${cfg.sessionUser} = {
+      isSystemUser = true;
+      group = cfg.sessionUser;
+      home = cfg.sessionHome;
+      createHome = true;
+      shell = pkgs.bashInteractive;
+    };
+    users.groups.${cfg.sessionUser} = { };
+
+    # The node may run the session program as the sessions' user and the
+    # kill program as root, and nothing else (it chooses the session
+    # program's arguments, so it can run anything as the sessions' user:
+    # it is the more trusted of the two). Without a pty, so a run keeps its process group and
+    # its pipes.
+    security.sudo.enable = true;
+    security.sudo.extraRules = [
+      {
+        users = [ cfg.user ];
+        runAs = cfg.sessionUser;
+        commands = [{ command = "${session.claude}"; options = [ "NOPASSWD" ]; }];
+      }
+      {
+        users = [ cfg.user ];
+        runAs = "root";
+        commands = [{ command = "${session.kill}"; options = [ "NOPASSWD" ]; }];
+      }
+    ];
+    security.sudo.extraConfig = ''
+      Defaults!${session.claude} !use_pty
+      Defaults!${session.kill} !use_pty
+    '';
 
     systemd.tmpfiles.rules =
-      map (f: "A+ ${f} - - - - u:${cfg.user}:rwX,d:u:${cfg.user}:rwX") cfg.folders;
+      map
+        (f: "A+ ${f} - - - - u:${cfg.sessionUser}:rwX,d:u:${cfg.sessionUser}:rwX,u:${cfg.user}:--X,d:u:${cfg.user}:--X")
+        cfg.folders;
 
     systemd.services.golem-node = {
       description = "Golem node";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      path = [ cfg.claude.package pkgs.git pkgs.bash pkgs.coreutils ] ++ cfg.extraPackages;
       environment.HOME = cfg.home;
       serviceConfig = {
         User = cfg.user;
@@ -76,20 +138,20 @@ in
         LoadCredential = [ "token:${cfg.tokenFile}" ];
         Restart = "always";
         RestartSec = 5;
-        # Only the home and the folders can be written, and the people's
+        # Only the homes and the folders can be written, and the people's
         # homes are empty but for the folders. ("-": a folder that is not
-        # there yet does not stop the node.)
+        # there yet does not stop the node.) The sessions run inside this
+        # too.
         ProtectSystem = "strict";
         ProtectHome = "tmpfs";
-        BindPaths = map (p: "-${p}") ([ cfg.home ] ++ cfg.folders);
-        ReadWritePaths = map (p: "-${p}") ([ cfg.home ] ++ cfg.folders);
+        BindPaths = map (p: "-${p}") writable;
+        ReadWritePaths = map (p: "-${p}") writable;
         ProtectProc = "invisible";
         TasksMax = 1024;
         PrivateTmp = true;
-        NoNewPrivileges = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
         ProtectControlGroups = true;
+        # Not NoNewPrivileges, nor ProtectKernelTunables, ProtectKernelModules
+        # and the others that turn it on (systemd.exec(5)): sudo needs it off.
       };
     };
   };

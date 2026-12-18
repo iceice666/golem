@@ -26,16 +26,31 @@
     type = lib.types.str;
     default = "golem-node";
     description = ''
-      The OS user that runs the node and its sessions. It gets only the
-      folders below. It needs its own Claude login, once:
-      `sudo -u golem-node -H claude login`.
+      The OS user that runs the node. It reads the token; the sessions,
+      which run as `sessionUser`, cannot.
     '';
   };
 
   home = lib.mkOption {
     type = lib.types.str;
     default = "/var/lib/golem-node";
-    description = "The user's home: its Claude login and settings live here.";
+    description = "The node user's home.";
+  };
+
+  sessionUser = lib.mkOption {
+    type = lib.types.str;
+    default = "golem-session";
+    description = ''
+      The OS user the sessions run as (through sudo, with one rule for two
+      programs). It gets the folders below. It needs its own Claude login,
+      once: `sudo -u golem-session -H claude login`.
+    '';
+  };
+
+  sessionHome = lib.mkOption {
+    type = lib.types.str;
+    default = "/var/lib/golem-session";
+    description = "The sessions' home: their Claude login and settings live here.";
   };
 
   core = lib.mkOption {
@@ -61,9 +76,9 @@
     type = lib.types.listOf lib.types.str;
     example = [ "/home/brian/code" ];
     description = ''
-      The folders sessions may run in, and below. The user gets read and
-      write access to them (ACLs), and the parents get only `x`, so they
-      can be passed through.
+      The folders sessions may run in, and below. The sessions' user gets
+      read and write access to them (ACLs); the node's user gets only `x`
+      on folders, to check the paths it is given.
     '';
   };
 

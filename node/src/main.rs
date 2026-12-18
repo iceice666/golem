@@ -11,9 +11,11 @@
 //! When the connection drops or goes quiet, or the node is told to quit
 //! (SIGTERM, SIGINT, SIGHUP), every run is stopped with its process group:
 //! a run nobody watches does not go on with the machine's credentials.
-//! What it cannot stop: a process that left its group (`setsid`, a double
-//! fork), and anything if the node itself is killed with SIGKILL. On NixOS
-//! systemd stops the whole unit; on macOS those are left running.
+//! With a `runner` and a `kill_command` (the Nix modules set both), the
+//! sessions run as their own OS user, and a stop also stops every program
+//! of that user, so what left its group goes too; what a node killed with
+//! SIGKILL left is stopped when it starts again. Without them, a process
+//! that left its group is not stopped.
 //!
 //! Usage: `golem-node --config node.toml`.
 
@@ -48,6 +50,17 @@ struct Config {
     folders: Vec<PathBuf>,
     #[serde(default = "default_max_runs")]
     max_runs: usize,
+    /// Put in front of the program, to run the sessions as another OS user
+    /// than the node: `["sudo", "-n", "-u", "golem-session", "--"]`. Then
+    /// a session cannot read the node's token or stop the node.
+    #[serde(default)]
+    runner: Vec<String>,
+    /// With a runner, the node cannot signal the sessions itself. This
+    /// program (the Nix modules run it as root through sudo, so sessions
+    /// cannot signal it either) is called with `group <pgid>` (stop a run
+    /// and its group) or `all` (stop every session program).
+    #[serde(default)]
+    kill_command: Vec<String>,
     claude: Claude,
 }
 
@@ -90,6 +103,9 @@ fn load(path: &Path) -> Result<Config, String> {
         return Err("folders is empty: give the folders sessions may run in".into());
     }
     insecure_ok(&config.core)?;
+    if !config.runner.is_empty() && config.kill_command.is_empty() {
+        return Err("runner needs kill_command: the node must be able to stop the sessions".into());
+    }
     if let Some(home) = std::env::var_os("HOME") {
         home_outside(&config.folders, Path::new(&home))?;
     }
@@ -291,10 +307,19 @@ fn start(config: &Config, runs: &Runs, out: &Out, job: Job) -> Result<(), String
         return Err("not a session id".into());
     }
     let folder = allowed(&config.folders, folder)?;
-    let mut cmd = Command::new(&config.claude.command);
-    cmd.args(argv(&config.claude, system, session, resume))
+    let args = argv(&config.claude, system, session, resume);
+    let mut cmd = match config.runner.split_first() {
+        None => Command::new(&config.claude.command),
+        Some((program, rest)) => {
+            let mut c = Command::new(program);
+            c.args(rest).arg(&config.claude.command);
+            c
+        }
+    };
+    cmd.args(args)
         .current_dir(&folder)
-        // No memory kept in the node's home across folders.
+        // No memory kept across folders. (Through sudo, which resets the
+        // environment, the session wrapper sets this instead.)
         .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -348,13 +373,16 @@ fn start(config: &Config, runs: &Runs, out: &Out, job: Job) -> Result<(), String
         // Checked again under the lock: a quit that came while it started
         // either sees this run or is seen here.
         let mut going = lock(runs);
-        if QUITTING.load(Ordering::SeqCst) {
+        if !QUITTING.load(Ordering::SeqCst) {
+            going.insert(run.clone(), child);
+        } else {
+            drop(going);
             kill_group(child.id());
             let _ = child.kill();
+            kill_command(&["group".to_string(), child.id().to_string()]);
             let _ = child.wait();
             return Err("this node is stopping".into());
         }
-        going.insert(run.clone(), child);
     }
     let runs = runs.clone();
     let out = out.clone();
@@ -371,15 +399,20 @@ fn start(config: &Config, runs: &Runs, out: &Out, job: Job) -> Result<(), String
                         // members, and the lock keeps a stop from using it
                         // after this.
                         done => {
-                            kill_group(child.id());
+                            let pid = child.id();
+                            kill_group(pid);
                             runs.remove(&run);
-                            Some(done.ok().flatten())
+                            Some((pid, done.ok().flatten()))
                         }
                     },
                 }
             };
             match status {
-                Some(status) => break status.map(|s| s.code()),
+                Some((pid, status)) => {
+                    // Outside the lock: the kill command may be slow.
+                    kill_command(&["group".to_string(), pid.to_string()]);
+                    break status.map(|s| s.code());
+                }
                 None => thread::sleep(Duration::from_millis(100)),
             }
         };
@@ -506,11 +539,48 @@ fn kill_group(pid: u32) {
     }
 }
 
+/// The config's `kill_command`, set once at the start.
+static KILL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Run the kill command, never with the runs locked, and wait for it at
+/// most a while: whatever it does, the node goes on.
+fn kill_command(args: &[String]) {
+    let Some((program, rest)) = KILL.get().and_then(|k| k.split_first()) else {
+        return;
+    };
+    let child = Command::new(program)
+        .args(rest)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("golem-node: cannot run the kill command: {e}");
+            return;
+        }
+    };
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(child.wait());
+    });
+    match result.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(other) => eprintln!("golem-node: the kill command failed: {other:?}"),
+        Err(_) => eprintln!("golem-node: the kill command did not end in 15 seconds"),
+    }
+}
+
 /// Stop a run and everything in its group.
 fn stop(runs: &Runs, run: &str) {
-    if let Some(child) = lock(runs).get_mut(run) {
+    let pid = lock(runs).get_mut(run).map(|child| {
         kill_group(child.id());
         let _ = child.kill();
+        child.id()
+    });
+    if let Some(pid) = pid {
+        kill_command(&["group".to_string(), pid.to_string()]);
     }
 }
 
@@ -519,6 +589,8 @@ fn stop_all(runs: &Runs) {
     for id in ids {
         stop(runs, &id);
     }
+    // What left its group (setsid, a double fork) too.
+    kill_command(&["all".to_string()]);
 }
 
 // -------------------------------------------------------------- connection
@@ -662,6 +734,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let _ = KILL.set(config.kill_command.clone());
+    // What sessions left from before (the node was killed) goes first.
+    kill_command(&["all".to_string()]);
     let runs: Runs = Arc::new(Mutex::new(HashMap::new()));
     // Told to quit: the runs go first.
     {
@@ -756,6 +831,23 @@ mod tests {
         assert_eq!(got, vec!["one", "\u{fffd}\u{fffd}two", "three"]);
         let long: Vec<u8> = std::iter::repeat_n(b'a', 20_000).chain(*b"end").collect();
         assert!(read_tail(&long[..], 8000).ends_with("aend"));
+    }
+
+    #[test]
+    fn a_runner_needs_a_kill_command() {
+        let root = temp("runner");
+        let base = format!(
+            "name = \"t\"\ncore = \"ws://127.0.0.1:1/node\"\ntoken_file = \"x\"\nfolders = [\"{}\"]\n",
+            root.join("code").display()
+        );
+        let write = |extra: &str| {
+            let p = root.join("node.toml");
+            std::fs::write(&p, format!("{base}{extra}[claude]\n")).unwrap();
+            load(&p)
+        };
+        assert!(write("").is_ok());
+        assert!(write("runner = [\"sudo\", \"-n\"]\n").is_err());
+        assert!(write("runner = [\"sudo\"]\nkill_command = [\"k\"]\n").is_ok());
     }
 
     #[test]

@@ -129,7 +129,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 
 ## 第 6 步做了什麼
 
-- **節點**（`node/`，`golem-node`）：裝在使用者的機器上，用專用的 OS 使用者跑。它主動用 WebSocket 連回核心的 `GET /node`，帶著 token 檔裡的 token；核心只用 token 認是哪個節點，不看節點自己說的名字。連線斷了會照 1、2、4…60 秒重連。核心只送四樣東西：資料夾、指示、要做的事、要開或接續的 session id。要跑什麼程式、用哪些工具、什麼權限模式、哪些資料夾可以用，全由節點自己的設定決定，核心改不到。資料夾先 `realpath`（`..`、symlink 都先解開），再按路徑的每一段比對，所以 `/home/a/code2` 不算在 `/home/a/code` 底下。程式印的每一行都送回核心（一行最多 1 MiB）。每件事結束時，它在同一個程序群組裡留下的程式也一起停掉。連線斷了、20 秒一次的心跳 90 秒都沒回應，或節點收到 SIGTERM、SIGINT、SIGHUP，節點就把正在跑的工作全部停掉，連同它們開的程式。這樣不會有沒人管的程式帶著那台機器的憑證繼續跑。停不掉的情況：離開了程序群組的程式（`setsid`、fork 兩次），以及節點自己被 SIGKILL 時（NixOS 上 systemd 會停掉整個 unit；macOS 上會留著）。核心那邊，連線 90 秒沒有任何訊息就當作斷了。工作階段不載入節點 home 裡的 `settings.json`（`--setting-sources project,local`），不用 MCP server（`--strict-mcp-config`），也不留自動記憶（`CLAUDE_CODE_DISABLE_AUTO_MEMORY`）。但節點的 home 還是可寫的（Claude 要在那裡寫登入和 session），所以工作階段仍能改 `~/.bashrc` 這類之後每個工作階段都會讀的檔案；這也是還沒處理的缺口。節點的 home 不能在 `folders` 裡面。
+- **節點**（`node/`，`golem-node`）：裝在使用者的機器上，用專用的 OS 使用者（`golem-node`）跑；工作階段用另一個 OS 使用者（`golem-session`），透過 sudo 啟動（設定裡的 `runner`），所以工作階段讀不到節點的 token，也不能對節點送訊號。它主動用 WebSocket 連回核心的 `GET /node`，帶著 token 檔裡的 token；核心只用 token 認是哪個節點，不看節點自己說的名字。連線斷了會照 1、2、4…60 秒重連。核心只送四樣東西：資料夾、指示、要做的事、要開或接續的 session id。要跑什麼程式、用哪些工具、什麼權限模式、哪些資料夾可以用，全由節點自己的設定決定，核心改不到。資料夾先 `realpath`（`..`、symlink 都先解開），再按路徑的每一段比對，所以 `/home/a/code2` 不算在 `/home/a/code` 底下。程式印的每一行都送回核心（一行最多 1 MiB）。每件事結束時，它在同一個程序群組裡留下的程式也一起停掉。連線斷了、20 秒一次的心跳 90 秒都沒回應，或節點收到 SIGTERM、SIGINT、SIGHUP，節點就把正在跑的工作全部停掉，連同它們開的程式。這樣不會有沒人管的程式帶著那台機器的憑證繼續跑。節點不能直接停掉另一個使用者的程式，所以透過 `kill_command` 停：一個用 sudo 以 root 跑的固定程式，只停 `golem-session` 的程式，工作階段也不能對它送訊號。停一件事時停它的程序群組；全部停掉時停 `golem-session` 的所有程式，重複到一個都不剩，所以離開了程序群組或一直 fork 的程式也會停。節點呼叫它時不拿著鎖、最多等 15 秒。節點自己被 SIGKILL 時，留下的程式會在節點下次啟動時停掉（NixOS 上 systemd 本來就會停掉整個 unit）。核心那邊，連線 90 秒沒有任何訊息就當作斷了。工作階段不載入節點 home 裡的 `settings.json`（`--setting-sources project,local`），不用 MCP server（`--strict-mcp-config`），也不留自動記憶（`CLAUDE_CODE_DISABLE_AUTO_MEMORY`）。但工作階段的 home 還是可寫的（Claude 要在那裡寫登入和 session），所以工作階段仍能改 `~/.bashrc` 這類之後每個工作階段都會讀的檔案；這是還沒處理的缺口。節點的 home 不能在 `folders` 裡面。
 - **工作階段**（`work.gleam`、`core.gleam`）：每個工作階段屬於一個主題，有一台機器、一個資料夾和一個後端的 session；交代下一件事時接續同一個 session。同一個工作階段一次只跑一件事。開工作階段有兩條路，照規格：
   - 使用者自己開：shell 或 `/sessions` 頁面，不過閘門。
   - 助理用 `session.start`（External）：每次都開卡片問使用者，卡片上有機器、資料夾和要做的事；接續一個工作階段時也要寫明它的機器和資料夾，對不上就拒絕。節點沒連上、沒有這台機器、或資料夾不在節點的清單裡，在開卡片之前就拒絕。卡片和 shell 上，機器寫回來的文字會去掉控制字元和方向字元。
@@ -137,12 +137,13 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 - **結束**：每件事做完、失敗、被停掉或被打斷，都會產生一個 `FeedItem` 事件（feed 是 `sessions`，訂閱了的 plugin 才收到，標成「私人」和「不可信」），並在主對話開一張卡片（種類 `work`，選項「知道了」），上面有機器、資料夾、交代的事和結果。助理用 `session.read` 讀結果：這個工具會打開「私人」和「不可信」，因為結果是那台機器上的工作階段自己寫的。
 - **停止**：一件事的時間上限是 `[nodes] run_timeout_s`，預設兩小時，到了就停。使用者可以 `:stop`。節點斷線時，它正在跑的事標成「被打斷」。核心重開時，還在跑的事也標成「被打斷」並開卡片。
 - **主題**：主題記著常用的機器和資料夾；使用者用 `:topic` 或頁面設定，用 `:in 主題 …` 開工作階段時拿來用。助理的 `session.start` 一定要寫明機器和資料夾，不會用主題的預設值，所以卡片上看到的就是實際要用的。沒給主題時，主題用資料夾的名字。
-- **部署**：`nix/node.nix`（NixOS）和 `nix/node-darwin.nix`（nix-darwin）有一樣的選項：`name`、`core`、`tokenFile`、`folders`、`user`、`claude.*`。
-  - NixOS：systemd 把整個檔案系統對它設成唯讀，只有它的 home 和那些資料夾可以寫。`/home`、`/root` 換成空的資料夾，只把那些資料夾掛回去，所以讀不到其他人 home 裡的檔案。資料夾設 ACL；token 用 systemd credential 傳。
-  - macOS：沒有 systemd 的沙盒，限制只靠專用的 OS 使用者和 ACL。上層的資料夾要給 `search`，所以上層資料夾裡「其他人可讀」的檔案，知道名字就讀得到。token 檔要讓那個使用者讀得到。
-  - 還沒處理的缺口（寫在 module 開頭）：工作階段和節點是同一個 OS 使用者，所以工作階段讀得到節點的 token，也能停掉節點；拿到 token 的人可以冒充這台機器連上來，這時核心會說「從新的連線連上，舊的連線關掉了」並留紀錄。工作階段可以改節點 home 裡的 shell 設定（`~/.bashrc`），之後每個資料夾的工作階段都會跑到；也可以改同一個資料夾裡下一個工作階段會跑的東西（`.claude/settings.json`、`.git/hooks`），在那個資料夾工作的人也會跑到。
+- **部署**：`nix/node.nix`（NixOS）和 `nix/node-darwin.nix`（nix-darwin）有一樣的選項：`name`、`core`、`tokenFile`、`folders`、`user`、`sessionUser`、`sessionHome`、`claude.*`（macOS 另外要 `uid`、`sessionUid`）。兩個 module 都加 sudo 規則（見 `nix/node-session.nix`），不用 pty：`golem-node` 只能以 `golem-session` 的身分跑啟動 claude 的程式，以 root 跑停程式的程式。啟動 claude 的程式由節點決定參數，所以節點實際上能以 `golem-session` 跑任何東西；節點是兩者中比較可信的那個。NixOS 上工作階段用 `setpriv --no-new-privs` 啟動，所以 setuid 程式（su、crontab、sudo）對它沒用；macOS 沒有這個。
+  - NixOS：systemd 把整個檔案系統對它（和它啟動的工作階段）設成唯讀，只有兩個 home 和那些資料夾可以寫。`/home`、`/root` 換成空的資料夾，只把那些資料夾掛回去，所以讀不到其他人 home 裡的檔案。資料夾設 ACL（`golem-session` 讀寫，`golem-node` 只能通過）；token 用 systemd credential 傳，只有 `golem-node` 讀得到。sudo 需要 unit 沒有 `NoNewPrivileges`，所以會打開它的那些設定（`ProtectKernelTunables` 等）都沒用；工作階段自己由 `setpriv` 補上。工作階段和節點共用 unit 的 `TasksMax`，用光時節點暫時無法啟動停程式的程式（寫在 module 開頭）。
+  - macOS：沒有 systemd 的沙盒，限制只靠專用的 OS 使用者和 ACL。上層的資料夾要給 `search`，所以上層資料夾裡「其他人可讀」的檔案，知道名字就讀得到。token 檔要只讓 `golem-node` 讀得到（sops-nix：owner 設成它，mode 0400）。
+  - 還沒處理的缺口（寫在 module 開頭）：工作階段可以改它自己 home 裡的 shell 設定（`~/.bashrc`），之後每個資料夾的工作階段都會跑到；也可以改同一個資料夾裡下一個工作階段會跑的東西（`.claude/settings.json`、`.git/hooks`），在那個資料夾工作的人也會跑到。
   - flake 有 `packages.<system>.golem-node`、`nixosModules.node`、`darwinModules.node`。
-  - 節點的使用者要自己登入一次 `claude`：`sudo -u golem-node -H claude login`。
+  - 工作階段的使用者要自己登入一次 `claude`：`sudo -u golem-session -H claude login`。
+  - token 還是可能被偷（例如從部署的機器上）。拿到 token 的人可以冒充這台機器連上來，這時核心會說「從新的連線連上，舊的連線關掉了」並留紀錄；真的節點不在線時，冒充的連線不會有通知。
 
 ## 我自己決定、規格沒寫清楚的地方
 
@@ -238,7 +239,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 73. **一行紀錄最多 64 KiB**：超過的截斷，標成 `cut`。逐字的片段不記，因為完整的回覆就在後面的行裡。
 74. **節點斷線就停掉工作**：不會在重連後接回去。好處是沒有人看著的程式不會留在那台機器上繼續跑；壞處是網路不穩時工作會被打斷。被打斷的工作階段可以接著交代下一件事（接續同一個後端 session）。停不掉的情況見上面「節點」一項。同一個 token 有新的連線時，新的取代舊的（舊的可能只是沒斷乾淨），並告訴使用者。
 75. **macOS 的限制比較鬆**：nix-darwin 沒有 systemd 那樣的檔案系統沙盒。節點的 OS 使用者讀得到所有「其他人可讀」的檔案，包括資料夾上層（例如你的 home）裡的；只有寫入被限制在 ACL 給的資料夾裡。NixOS 上 `/home` 被換掉，但 `/home` 以外「其他人可讀」的檔案一樣讀得到。
-76. **工作階段和節點用同一個 OS 使用者**：這一版沒有分開，所以工作階段讀得到節點的 token。分成兩個使用者（節點用一個，工作階段用另一個讀不到 token 的）要改節點啟動程式的方式，留到之後。
+76. **工作階段和節點用不同的 OS 使用者**：和 `nix/sandbox.nix` 一樣用 sudo 加固定的 wrapper，不讓節點用 root 或 capability 自己換使用者：節點的程式不需要任何特權，sudo 規則也只允許兩個固定的程式。代價是 NixOS 上 unit 不能用 `NoNewPrivileges`（工作階段用 `setpriv` 自己補上）。停程式的程式用 root 跑：若用 `golem-session` 跑，工作階段可以讓它停住，連帶卡住節點。「全部停掉」會停掉 `golem-session` 的所有程式，所以那個使用者不要拿來做別的事。設定裡沒有 `runner` 時（例如測試），工作階段和節點是同一個使用者。
 
 ## 下一步
 
