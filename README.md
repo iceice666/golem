@@ -103,6 +103,7 @@ Shell 裡還有 `:log`、`:trace <command id>`、`:replay <plugin>`、`:plugins`
 22. **Prompt 檔放在 `<workspaces>.prompts`**，只有核心的使用者能開，檔名是隨機的。沙盒的使用者能寫工作區，不能讓核心寫到別的地方。
 23. **一輪逾時或核心停止時**，先送 SIGTERM（sudo 會轉給它跑的程式）給程式和它的子程序，兩秒後再 SIGKILL。還沒做到的：只殺得到直接的子程序（孫程序和換了 parent 的會留下來，要改成整個 process group）；核心停止時不等程式真的結束。
 24. **只有對話 plugin 能用 `stream_to`**：串流的回覆會顯示在對話裡，也會變成歷史裡助理說的話。別的 plugin 的 `RunAgent` 帶 `stream_to`，整批不執行。
+25. **後端的對話紀錄存在使用者的 `~/.claude/projects/` 裡**（因為這台機器共用 `~/.claude`）：每個工作區一個資料夾，`claude --resume` 看得到。檢查過沒有產生 `memory/`。用 `nix/sandbox.nix` 的專用使用者時，紀錄留在它自己的設定目錄。
 
 ## 下一步
 

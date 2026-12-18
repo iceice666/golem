@@ -16,6 +16,7 @@ import golem/config
 import golem/core.{type Notice}
 import golem/http as golem_http
 import golem/json_schema
+import golem/manifest
 import golem/primitive
 import golem/store
 import golem/value
@@ -445,4 +446,25 @@ pub fn a_resumed_session_gets_what_the_last_run_left_out_test() {
   assert string.contains(prompt, "#1 你說了：first")
   assert !string.contains(prompt, "你說了：second")
   core.stop(env.c)
+}
+
+pub fn only_the_conversation_plugin_streams_test() {
+  let assert Ok(other) =
+    manifest.parse("name = \"other\"\n[uses]\nagent = true\n")
+  let run =
+    primitive.AgentRun(
+      backend: primitive.ClaudeCode,
+      context: [],
+      tools: [],
+      output: None,
+      place: primitive.Sandbox,
+      session: Some("x"),
+      stream_to: Some(primitive.main),
+    )
+  let assert Error(_) = manifest.allows(other, primitive.RunAgent(run))
+  assert manifest.allows(
+      other,
+      primitive.RunAgent(primitive.AgentRun(..run, stream_to: None)),
+    )
+    == Ok(Nil)
 }
