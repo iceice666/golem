@@ -34,3 +34,25 @@ Any function can return `{"error": "..."}` instead. The core then records the ca
 and keeps the state that it had before.
 
 `golem_view`, `golem_migrate` and `golem_query` are optional.
+
+## Shared content
+
+`UserMessage` has `shared`: `null`, or `{"title", "text", "url"}` (each may be `null`).
+`text` is what the user typed; `shared` is what they shared from another app.
+The core gives the two parts different sources (`ByUser`, `SharedByUser`).
+
+## Results of RunAgent and Infer
+
+The `CommandDone` of a `RunAgent` or an `Infer` carries:
+
+```json
+{"ok": {"text": "the reply", "output": null, "session": "main"}}
+```
+
+- `text`: the reply as text.
+- `output`: the reply as JSON when the command had an `output` schema, else `null`.
+  The core checks it against the schema; a reply that does not match is an error.
+- `session`: the session that the run continued; always `null` for `Infer`.
+
+A run that fails, times out, or was cut off by a restart of the core gives
+`{"error": "..."}`.

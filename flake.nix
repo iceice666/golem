@@ -9,6 +9,9 @@
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      # The sandbox for the assistant's runs. See nix/sandbox.nix.
+      nixosModules.sandbox = import ./nix/sandbox.nix;
+
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [

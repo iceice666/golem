@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["sdk", "plugins/echo", "plugins/homework"]
+members = ["sdk", "plugins/echo", "plugins/homework", "plugins/conversation"]
 
 [workspace.dependencies]
 golem_sdk = { path = "sdk" }

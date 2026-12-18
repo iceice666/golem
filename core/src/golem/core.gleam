@@ -24,11 +24,16 @@ import gleam/set
 import gleam/string
 import gleam/time/duration
 import gleam/time/timestamp
+import golem/agent
+import golem/claude
+import golem/config.{type Config}
+import golem/context
 import golem/gate
+import golem/json_schema
 import golem/manifest.{type Manifest}
 import golem/primitive.{
-  type Command, type Event, type EventBody, type Origin, CommandDone, Emitted,
-  FeedItem, FromSystem, TimerFired, UserMessage,
+  type AgentRun, type Command, type Event, type EventBody, type Origin,
+  CommandDone, Emitted, FeedItem, FromSystem, TimerFired, UserMessage,
 }
 import golem/runtime
 import golem/store.{type Store, QueuedCommand}
@@ -46,6 +51,14 @@ pub type Notice {
   /// The gate asked the user. Cards come in step 3.
   Waiting(command: String, plugin: String, summary: String)
   Uncertain(command: String, plugin: String, summary: String)
+  /// A piece of a reply, while the assistant writes it.
+  Streamed(command: String, conversation: String, text: String)
+  /// A `RunAgent` or `Infer` ended. `conversation` is where it streamed to.
+  RunFinished(
+    command: String,
+    conversation: Option(String),
+    result: Result(String, String),
+  )
 }
 
 pub type Target {
@@ -81,8 +94,35 @@ pub opaque type Message {
     result: Result(Value, String),
   )
   TimerDue(plugin: String, name: String)
+  RunProgress(command: String, progress: agent.Progress)
+  RunEnded(
+    queued: store.QueuedCommand,
+    origin: Origin,
+    kind: RunKind,
+    result: Result(claude.Final, String),
+  )
   Listen(Subject(Notice))
   Shutdown(reply: Subject(Nil))
+}
+
+type RunKind {
+  /// `resumed` is true when the run continued a live backend session.
+  AgentKind(run: AgentRun, resumed: Bool)
+  InferKind(output: Option(Value))
+}
+
+/// A `RunAgent` or `Infer` that is going on.
+type Running {
+  Running(
+    conversation: Option(String),
+    /// The session key (`plugin/name`).
+    session: Option(String),
+    steps: Int,
+    /// What the session will have seen if this run succeeds.
+    sent_upto: Int,
+    sent_anchor: Int,
+    pid: process.Pid,
+  )
 }
 
 type Loaded {
@@ -96,6 +136,10 @@ type State {
     plugins: Dict(String, Loaded),
     listeners: List(Subject(Notice)),
     timers: Dict(#(String, String), process.Timer),
+    config: Config,
+    runs: Dict(String, Running),
+    /// Runs that wait for their session to be free, oldest first.
+    waiting: Dict(String, List(#(store.QueuedCommand, Origin))),
   )
 }
 
@@ -108,6 +152,10 @@ pub type Core =
 /// the last run: commands that did not finish, events that were not processed,
 /// and timers.
 pub fn start(path: String) -> Result(Core, String) {
+  start_with(path, config.default())
+}
+
+pub fn start_with(path: String, config: Config) -> Result(Core, String) {
   actor.new_with_initialiser(30_000, fn(self) {
     use store <- result.try(store.open(path))
     let state =
@@ -117,6 +165,9 @@ pub fn start(path: String) -> Result(Core, String) {
         plugins: dict.new(),
         listeners: [],
         timers: dict.new(),
+        config:,
+        runs: dict.new(),
+        waiting: dict.new(),
       )
     use state <- result.try(load_plugins(state))
     let state = recover(state)
@@ -145,9 +196,19 @@ pub fn install(
 
 /// The user typed a message. Returns the event id.
 pub fn user_message(core: Core, conversation: String, text: String) -> Int {
+  share(core, conversation, text, None)
+}
+
+/// The user shared something from another app, maybe with a line of their own.
+pub fn share(
+  core: Core,
+  conversation: String,
+  text: String,
+  shared: Option(primitive.Shared),
+) -> Int {
   process.call(core, 10_000, fn(reply) {
     Ingest(
-      UserMessage(conversation, text),
+      UserMessage(conversation, text, shared),
       None,
       primitive.FromUser,
       Broadcast,
@@ -202,7 +263,15 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
 
     TimerDue(plugin, name) -> actor.continue(timer_due(state, plugin, name))
 
+    RunProgress(id, progress) ->
+      actor.continue(run_progress(state, id, progress))
+
+    RunEnded(queued, origin, kind, result) ->
+      actor.continue(run_ended(state, queued, origin, kind, result))
+
     Shutdown(reply) -> {
+      // Stop the runs that are going on, and kill their programs.
+      dict.each(state.runs, fn(_, running) { agent.stop(running.pid) })
       dict.each(state.plugins, fn(_, loaded) {
         process.send(loaded.worker, StopWorker)
       })
@@ -346,6 +415,18 @@ fn ingest(
 ) -> Event {
   let to = targets(state, body, target)
   let event = store.add_event(state.store, cause, origin, body, to)
+  case body {
+    UserMessage(conversation:, ..) ->
+      store.add_conversation_item(
+        state.store,
+        conversation,
+        event.id,
+        event.id,
+        store.UserItem,
+        int.to_string(event.id),
+      )
+    _ -> Nil
+  }
   deliver(state, event, to)
   event
 }
@@ -490,12 +571,13 @@ fn dispatch(
           state
         }
         gate.Deny(reason) -> {
-          reply_done(
-            state,
-            queued,
-            origin,
-            Error("refused by the gate: " <> reason),
-          )
+          let _ =
+            reply_done(
+              state,
+              queued,
+              origin,
+              Error("refused by the gate: " <> reason),
+            )
           state
         }
       }
@@ -515,6 +597,14 @@ fn execute(state: State, queued: store.QueuedCommand, origin: Origin) -> State {
   case queued.command {
     primitive.Tell(conversation, text) -> {
       finish(state, queued, origin, Ok(value.Null), False)
+      store.add_conversation_item(
+        state.store,
+        conversation,
+        store.last_seq(state.store),
+        queued.event,
+        store.TellItem,
+        queued.id,
+      )
       notify(state, Told(queued.id, conversation, text, origin))
       state
     }
@@ -611,14 +701,9 @@ fn execute(state: State, queued: store.QueuedCommand, origin: Origin) -> State {
       finish(state, queued, origin, not_yet("tool " <> tool, step), True)
       state
     }
-    primitive.RunAgent(..) -> {
-      finish(state, queued, origin, not_yet("RunAgent", 2), True)
-      state
-    }
-    primitive.Infer(..) -> {
-      finish(state, queued, origin, not_yet("Infer", 2), True)
-      state
-    }
+    primitive.RunAgent(run) -> start_or_wait(state, queued, origin, run)
+    primitive.Infer(items, output, via) ->
+      start_infer(state, queued, origin, items, output, via)
     primitive.AskUser(..) -> {
       finish(state, queued, origin, not_yet("AskUser", 3), True)
       state
@@ -635,6 +720,18 @@ fn finish(
   result: Result(Value, String),
   reply: Bool,
 ) -> Nil {
+  let _ = finish_event(state, queued, origin, result, reply)
+  Nil
+}
+
+/// Like `finish`, and returns the `CommandDone` event if there is one.
+fn finish_event(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  result: Result(Value, String),
+  reply: Bool,
+) -> Option(Event) {
   {
     use <- store.transaction(state.store)
     store.append(
@@ -652,8 +749,8 @@ fn finish(
     store.set_status(state.store, queued.id, store.Done)
   }
   case reply {
-    True -> reply_done(state, queued, origin, result)
-    False -> Nil
+    True -> Some(reply_done(state, queued, origin, result))
+    False -> None
   }
 }
 
@@ -662,7 +759,7 @@ fn reply_done(
   queued: store.QueuedCommand,
   origin: Origin,
   result: Result(Value, String),
-) -> Nil {
+) -> Event {
   ingest(
     state,
     CommandDone(queued.id, result),
@@ -670,7 +767,483 @@ fn reply_done(
     origin,
     To(queued.plugin),
   )
+}
+
+// -------------------------------------------------------------------- runs
+
+/// Write one `AgentStep` record: one step of a run of the assistant.
+fn agent_step(
+  state: State,
+  queued: store.QueuedCommand,
+  step: Int,
+  kind: String,
+  data: json.Json,
+) -> Nil {
+  store.append(
+    state.store,
+    "AgentStep",
+    Some(queued.event),
+    Some(queued.plugin),
+    Some(queued.id),
+    json.object([
+      #("command", json.string(queued.id)),
+      #("step", json.int(step)),
+      #("kind", json.string(kind)),
+      #("data", data),
+    ]),
+  )
   Nil
+}
+
+fn fail_now(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  result: Result(Value, String),
+) -> State {
+  finish(state, queued, origin, result, True)
+  state
+}
+
+fn session_busy(state: State, key: String) -> Bool {
+  dict.values(state.runs) |> list.any(fn(r) { r.session == Some(key) })
+}
+
+/// Sessions belong to the plugin that names them: two plugins can use the same
+/// name without sharing a backend session.
+fn session_key(plugin: String, name: String) -> String {
+  plugin <> "/" <> name
+}
+
+/// A session has one run at a time, so the backend session sees the turns in
+/// order. A run for a busy session waits.
+fn start_or_wait(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  run: AgentRun,
+) -> State {
+  case run.backend, run.place, run.session {
+    primitive.Codex, _, _ ->
+      fail_now(state, queued, origin, not_yet("the Codex backend", 8))
+    _, primitive.OnNode(..), _ ->
+      fail_now(state, queued, origin, not_yet("RunAgent on a node", 6))
+    primitive.ClaudeCode, primitive.Sandbox, Some(name) ->
+      case manifest.valid_name(name) {
+        False ->
+          fail_now(
+            state,
+            queued,
+            origin,
+            Error(
+              "bad session name \""
+              <> name
+              <> "\": use lowercase letters, digits, _ or -",
+            ),
+          )
+        True -> {
+          let key = session_key(queued.plugin, name)
+          case session_busy(state, key) {
+            True -> {
+              let queue = dict.get(state.waiting, key) |> result.unwrap([])
+              let waiting =
+                dict.insert(
+                  state.waiting,
+                  key,
+                  list.append(queue, [#(queued, origin)]),
+                )
+              State(..state, waiting:)
+            }
+            False -> start_agent(state, queued, origin, run, False, 0)
+          }
+        }
+      }
+    primitive.ClaudeCode, primitive.Sandbox, None ->
+      start_agent(state, queued, origin, run, False, 0)
+  }
+}
+
+/// Run `body` in a new process and send its result to the core. If the
+/// process crashes, the core still gets a `RunEnded`, so a session never
+/// stays busy.
+fn spawn_run(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  kind: RunKind,
+  body: fn() -> Result(claude.Final, String),
+) -> process.Pid {
+  let self = state.self
+  process.spawn_unlinked(fn() {
+    let result = case rescue(body) {
+      Ok(result) -> result
+      Error(crash) -> Error("the run crashed: " <> crash)
+    }
+    process.send(self, RunEnded(queued, origin, kind, result))
+  })
+}
+
+@external(erlang, "golem_port_ffi", "rescue")
+fn rescue(body: fn() -> a) -> Result(a, String)
+
+fn start_agent(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  run: AgentRun,
+  rebuild: Bool,
+  first_step: Int,
+) -> State {
+  let key = option.map(run.session, session_key(queued.plugin, _))
+  let saved = case key {
+    Some(k) ->
+      store.session(state.store, k)
+      |> result.unwrap(store.Session(k, "", False, False, 0, 0))
+    None -> store.Session("", "", False, False, 0, 0)
+  }
+  let live = !rebuild && saved.backend_session != "" && key != None
+  let since = case live, run.session {
+    True, Some(name) ->
+      context.After(saved.sent_upto, saved.sent_anchor, queued.plugin, name)
+    _, _ -> context.Everything
+  }
+  case context.resolve(state.store, queued.plugin, run.context, since) {
+    Error(e) -> {
+      let state = fail_now(state, queued, origin, Error(e))
+      next_waiting(state, key)
+    }
+    Ok(resolved) -> {
+      // The labels only turn on, and they stay with the session.
+      let private = saved.private || resolved.private
+      let untrusted = saved.untrusted || resolved.untrusted
+      let session = case live {
+        True -> claude.Resume(saved.backend_session)
+        False -> claude.NewSession(agent.new_session_id())
+      }
+      // Everything in the log up to now is either sent in this run or already
+      // in the backend session. It is saved only if the run succeeds.
+      let sent_upto = store.last_seq(state.store)
+      let sent_anchor = option.unwrap(resolved.until, sent_upto + 1)
+      {
+        use <- store.transaction(state.store)
+        agent_step(
+          state,
+          queued,
+          first_step,
+          "context",
+          json.object([
+            #("backend", json.string("ClaudeCode")),
+            #("session", json.nullable(run.session, json.string)),
+            #("backend_session", json.string(session.id)),
+            #("resumed", json.bool(live)),
+            #("private", json.bool(private)),
+            #("untrusted", json.bool(untrusted)),
+            #("refs", json.preprocessed_array(resolved.refs)),
+            #("dropped_history", json.int(resolved.dropped)),
+            #("tools", json.array(run.tools, json.string)),
+            #(
+              "tools_note",
+              json.string("Golem tools come with the tool server in step 3"),
+            ),
+          ]),
+        )
+        case key {
+          Some(k) ->
+            store.put_session(
+              state.store,
+              store.Session(
+                ..saved,
+                name: k,
+                backend_session: case live {
+                  True -> saved.backend_session
+                  False -> ""
+                },
+                private:,
+                untrusted:,
+              ),
+            )
+          None -> Nil
+        }
+      }
+      let self = state.self
+      let backend = state.config.backend
+      let id = queued.id
+      // One folder per session of each plugin. The names are checked, so the
+      // path cannot leave the workspaces folder.
+      let workspace =
+        queued.plugin
+        <> "/"
+        <> option.unwrap(run.session, ".run-" <> agent.new_session_id())
+      let pid =
+        spawn_run(state, queued, origin, AgentKind(run, live), fn() {
+          agent.run_agent(
+            backend,
+            resolved.system,
+            resolved.prompt,
+            run.output,
+            session,
+            workspace,
+            fn(progress) { process.send(self, RunProgress(id, progress)) },
+          )
+        })
+      let running =
+        Running(
+          conversation: run.stream_to,
+          session: key,
+          steps: first_step + 1,
+          sent_upto:,
+          sent_anchor:,
+          pid:,
+        )
+      State(..state, runs: dict.insert(state.runs, id, running))
+    }
+  }
+}
+
+fn start_infer(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  items: List(primitive.ContextItem),
+  output: Option(Value),
+  via: primitive.Provider,
+) -> State {
+  case via {
+    primitive.CodexCli ->
+      fail_now(state, queued, origin, not_yet("Infer with CodexCli", 8))
+    primitive.Api(_) ->
+      fail_now(
+        state,
+        queued,
+        origin,
+        Error("Infer with Api is not in the first version; use ClaudeCli"),
+      )
+    primitive.ClaudeCli ->
+      case
+        context.resolve(state.store, queued.plugin, items, context.Everything)
+      {
+        Error(e) -> fail_now(state, queued, origin, Error(e))
+        Ok(resolved) -> {
+          agent_step(
+            state,
+            queued,
+            0,
+            "context",
+            json.object([
+              #("backend", json.string("ClaudeCli")),
+              #("private", json.bool(resolved.private)),
+              #("untrusted", json.bool(resolved.untrusted)),
+              #("refs", json.preprocessed_array(resolved.refs)),
+              #("dropped_history", json.int(resolved.dropped)),
+            ]),
+          )
+          let backend = state.config.backend
+          let pid =
+            spawn_run(state, queued, origin, InferKind(output), fn() {
+              agent.infer(backend, resolved.system, resolved.prompt, output)
+            })
+          let running =
+            Running(
+              conversation: None,
+              session: None,
+              steps: 1,
+              sent_upto: 0,
+              sent_anchor: 0,
+              pid:,
+            )
+          State(..state, runs: dict.insert(state.runs, queued.id, running))
+        }
+      }
+  }
+}
+
+fn run_progress(state: State, id: String, progress: agent.Progress) -> State {
+  case dict.get(state.runs, id), progress {
+    Error(Nil), _ -> state
+    Ok(Running(conversation: Some(c), ..)), agent.Delta(text) -> {
+      notify(state, Streamed(id, c, text))
+      state
+    }
+    Ok(_), agent.Delta(_) -> state
+    Ok(running), agent.Step(kind, data) -> {
+      case store.command(state.store, id) {
+        Ok(queued) ->
+          agent_step(state, queued, running.steps, kind, value.to_json(data))
+        Error(Nil) -> Nil
+      }
+      let running = Running(..running, steps: running.steps + 1)
+      State(..state, runs: dict.insert(state.runs, id, running))
+    }
+  }
+}
+
+fn run_ended(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  kind: RunKind,
+  result: Result(claude.Final, String),
+) -> State {
+  let id = queued.id
+  case dict.get(state.runs, id) {
+    // Not a run of this core (it was cut off by a restart, and already
+    // finished as interrupted).
+    Error(Nil) -> state
+    Ok(running) -> {
+      let state = State(..state, runs: dict.delete(state.runs, id))
+      case kind, result {
+        // The backend lost the session. Build the whole context again from
+        // the log and start a new session. The run keeps its place.
+        AgentKind(run, True), Ok(final) if final.session_lost -> {
+          agent_step(
+            state,
+            queued,
+            running.steps,
+            "session_lost",
+            claude.final_to_json(final),
+          )
+          start_agent(state, queued, origin, run, True, running.steps + 1)
+        }
+        _, _ -> end_run(state, queued, origin, kind, result, running)
+      }
+    }
+  }
+}
+
+fn end_run(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  kind: RunKind,
+  result: Result(claude.Final, String),
+  running: Running,
+) -> State {
+  let id = queued.id
+  let #(output, session) = case kind {
+    AgentKind(run, _) -> #(run.output, run.session)
+    InferKind(output) -> #(output, None)
+  }
+  let outcome = case result {
+    Error(e) -> Error(e)
+    Ok(final) ->
+      case final.is_error {
+        True ->
+          Error(case final.errors {
+            // The text is the model's; it is not repeated in the error.
+            [] -> "the backend reported an error"
+            errors -> string.join(errors, "; ")
+          })
+        False -> reply_value(final, output, session)
+      }
+  }
+  {
+    use <- store.transaction(state.store)
+    agent_step(state, queued, running.steps, "result", case result {
+      Ok(final) -> claude.final_to_json(final)
+      Error(e) -> json.object([#("error", json.string(e))])
+    })
+    case running.session {
+      Some(key) ->
+        case store.session(state.store, key) {
+          Ok(row) ->
+            store.put_session(state.store, case result {
+              // The backend has everything up to the start of this run.
+              Ok(final) if !final.is_error && final.session != "" ->
+                store.Session(
+                  ..row,
+                  backend_session: final.session,
+                  sent_upto: running.sent_upto,
+                  sent_anchor: running.sent_anchor,
+                )
+              // We do not know what the backend session saw. The next run
+              // builds the context again from the log.
+              _ -> store.Session(..row, backend_session: "")
+            })
+          Error(Nil) -> Nil
+        }
+      None -> Nil
+    }
+  }
+  let done = finish_event(state, queued, origin, outcome, True)
+  case running.conversation, outcome, done {
+    Some(c), Ok(_), Some(event) ->
+      store.add_conversation_item(
+        state.store,
+        c,
+        event.id,
+        queued.event,
+        store.ReplyItem,
+        int.to_string(event.id),
+      )
+    _, _, _ -> Nil
+  }
+  notify(
+    state,
+    RunFinished(
+      id,
+      running.conversation,
+      result.map(outcome, fn(v) {
+        case value.field(v, "text") {
+          Ok(value.String(text)) -> text
+          _ -> ""
+        }
+      }),
+    ),
+  )
+  next_waiting(state, running.session)
+}
+
+/// The value of `CommandDone` for a run: `{"text", "output", "session"}`.
+/// With an `output` schema, the core checks the reply against it.
+fn reply_value(
+  final: claude.Final,
+  output: Option(Value),
+  session: Option(String),
+) -> Result(Value, String) {
+  let checked = case output {
+    None -> Ok(value.Null)
+    Some(schema) -> {
+      use data <- result.try(case final.structured {
+        Some(data) -> Ok(data)
+        None ->
+          value.parse(final.text)
+          |> result.replace_error("the reply is not JSON")
+      })
+      json_schema.check(schema, data)
+      |> result.map(fn(_) { data })
+      |> result.map_error(fn(e) {
+        "the reply does not match the output schema: " <> e
+      })
+    }
+  }
+  use data <- result.map(checked)
+  value.Object([
+    #("text", value.String(final.text)),
+    #("output", data),
+    #("session", case session {
+      Some(s) -> value.String(s)
+      None -> value.Null
+    }),
+  ])
+}
+
+fn next_waiting(state: State, key: Option(String)) -> State {
+  case key {
+    None -> state
+    Some(key) ->
+      case dict.get(state.waiting, key) {
+        Ok([#(queued, origin), ..rest]) -> {
+          let state =
+            State(..state, waiting: dict.insert(state.waiting, key, rest))
+          case queued.command {
+            primitive.RunAgent(run) ->
+              start_agent(state, queued, origin, run, False, 0)
+            _ -> state
+          }
+        }
+        _ -> state
+      }
+  }
 }
 
 // ------------------------------------------------------------------ timers
@@ -733,24 +1306,45 @@ fn timer_due(state: State, plugin: String, name: String) -> State {
 // ---------------------------------------------------------------- recovery
 
 fn recover(state: State) -> State {
-  // 1. Commands that were committed but never went through the gate.
-  let state =
-    store.commands_with_status(state.store, store.New)
-    |> list.fold(state, fn(state, q) { dispatch(state, q, origin_of(state, q)) })
-  // 2. Commands that passed the gate but did not finish. They may or may not
-  //    have run. Redo those that are safe to redo; flag the rest.
+  // 1. Commands that passed the gate but did not finish. They may or may not
+  //    have run. Redo those that are safe to redo; flag the rest. This comes
+  //    before step 2, so runs that step 2 starts are not taken as cut off.
   let state =
     store.commands_with_status(state.store, store.Allowed)
     |> list.fold(state, fn(state, q) {
-      case safe_to_redo(q.command) {
-        True -> execute(state, q, origin_of(state, q))
-        False -> {
+      case q.command, safe_to_redo(q.command) {
+        // A run of the model is not redone: it costs quota and could reply
+        // twice. The plugin gets an error and can start a new one.
+        primitive.RunAgent(..), _ | primitive.Infer(..), _ -> {
+          // We do not know what the backend session saw, so the next run
+          // builds its context again from the log.
+          case q.command {
+            primitive.RunAgent(primitive.AgentRun(session: Some(name), ..)) ->
+              case store.session(state.store, session_key(q.plugin, name)) {
+                Ok(row) ->
+                  store.put_session(
+                    state.store,
+                    store.Session(..row, backend_session: ""),
+                  )
+                Error(Nil) -> Nil
+              }
+            _ -> Nil
+          }
+          finish(state, q, origin_of(state, q), Error(interrupted), True)
+          state
+        }
+        _, True -> execute(state, q, origin_of(state, q))
+        _, False -> {
           store.set_status(state.store, q.id, store.Uncertain)
           notify(state, Uncertain(q.id, q.plugin, summary(q.command)))
           state
         }
       }
     })
+  // 2. Commands that were committed but never went through the gate.
+  let state =
+    store.commands_with_status(state.store, store.New)
+    |> list.fold(state, fn(state, q) { dispatch(state, q, origin_of(state, q)) })
   // 3. Events that plugins did not process.
   dict.each(state.plugins, fn(name, loaded) {
     store.pending_events(state.store, name, loaded.row.last_event)
@@ -760,6 +1354,8 @@ fn recover(state: State) -> State {
   store.timers(state.store)
   |> list.fold(state, fn(state, t) { schedule(state, t.plugin, t.name, t.at) })
 }
+
+const interrupted = "interrupted: the core restarted while this run was going"
 
 fn origin_of(state: State, queued: store.QueuedCommand) -> Origin {
   case store.event(state.store, queued.event) {

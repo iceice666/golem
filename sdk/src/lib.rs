@@ -63,9 +63,12 @@ pub enum Origin {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum EventBody {
+    /// `text` is what the user typed. `shared` is what they shared into Golem
+    /// from another app; the user did not write it.
     UserMessage {
         conversation: ConversationId,
         text: String,
+        shared: Option<Shared>,
     },
     /// The user answered a card, or pressed something in the plugin's view.
     UserAction { source: ActionSource, value: Value },
@@ -84,6 +87,14 @@ pub enum EventBody {
     FeedItem { feed: FeedId, item: Value },
     /// Sent by another plugin with `Command::Emit`.
     Emitted { topic: String, payload: Value },
+}
+
+/// Content shared from another app. Every field may be absent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shared {
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,6 +166,37 @@ pub struct AgentRun {
     pub stream_to: Option<ConversationId>,
 }
 
+impl AgentRun {
+    /// A run of Claude Code in the sandbox. It continues `session`, and its reply
+    /// is shown in `conversation` while it is written.
+    pub fn chat(
+        context: Vec<ContextItem>,
+        session: impl Into<String>,
+        conversation: impl Into<ConversationId>,
+    ) -> Self {
+        AgentRun {
+            backend: Backend::ClaudeCode,
+            context,
+            tools: vec![],
+            output: None,
+            place: Place::Sandbox,
+            session: Some(session.into()),
+            stream_to: Some(conversation.into()),
+        }
+    }
+}
+
+/// What a finished `RunAgent` or `Infer` sends back in `CommandDone`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentReply {
+    /// The reply as text.
+    pub text: String,
+    /// The reply as JSON, when the command had an `output` schema.
+    pub output: Option<Value>,
+    /// The session that the run continued. Always `None` for `Infer`.
+    pub session: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backend {
     ClaudeCode,
@@ -180,6 +222,30 @@ pub enum ContextItem {
     Memory { select: MemorySelect },
     /// The content of an event, for example the result of a `gmail.read`.
     EventContent { event: EventId },
+}
+
+impl ContextItem {
+    pub fn instruction(text: impl Into<String>) -> Self {
+        ContextItem::Instruction { text: text.into() }
+    }
+
+    /// The conversation so far. `budget` is in characters.
+    pub fn history(conversation: impl Into<ConversationId>, budget: u64) -> Self {
+        ContextItem::History {
+            conversation: conversation.into(),
+            budget,
+        }
+    }
+
+    pub fn memory() -> Self {
+        ContextItem::Memory {
+            select: MemorySelect::Auto,
+        }
+    }
+
+    pub fn event(event: EventId) -> Self {
+        ContextItem::EventContent { event }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,6 +319,21 @@ impl Command {
             plugin: plugin.into(),
             name: name.into(),
             args,
+        }
+    }
+
+    /// Start one run of the assistant.
+    pub fn run_agent(run: AgentRun) -> Self {
+        Command::RunAgent { run }
+    }
+
+    /// Send one request to a model with `claude -p`. With `output`, the reply
+    /// must match that JSON Schema.
+    pub fn infer(context: Vec<ContextItem>, output: Option<Schema>) -> Self {
+        Command::Infer {
+            context,
+            output,
+            via: Provider::ClaudeCli,
         }
     }
 

@@ -10,8 +10,10 @@
 //! | `/panic`           | panic, so the call traps                             |
 //! | `/loop`            | loop for ever, so the call runs out of fuel           |
 //! | `/many`            | return 40 commands, more than the limit of 32         |
+//! | `/infer <text>`    | `Infer` with an output schema `{"answer": string}`    |
+//! | `/peek <event>`    | `Infer` that reads event `<event>` (refused unless it was sent to echo) |
 
-use golem_sdk::{json, plugin, Command, CommandResult, Event, EventBody, Value};
+use golem_sdk::{json, plugin, Command, CommandResult, ContextItem, Event, EventBody, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize)]
@@ -22,7 +24,9 @@ pub struct State {
 
 pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
     match event.body {
-        EventBody::UserMessage { conversation, text } => {
+        EventBody::UserMessage {
+            conversation, text, ..
+        } => {
             let text = text.trim().to_string();
             if text == "/panic" {
                 panic!("asked to panic");
@@ -44,6 +48,21 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
                     Command::set_timer("echo", at.trim(), json!({ "set_at": event.at })),
                     Command::tell(&conversation, format!("好，{} 提醒你", at.trim())),
                 ]
+            } else if text.starts_with("/infer ") {
+                vec![Command::infer(
+                    vec![
+                        ContextItem::instruction("Answer the question in the message in one short sentence."),
+                        ContextItem::event(event.id),
+                    ],
+                    Some(json!({
+                        "type": "object",
+                        "properties": { "answer": { "type": "string" } },
+                        "required": ["answer"]
+                    })),
+                )]
+            } else if let Some(id) = text.strip_prefix("/peek ") {
+                let id = id.trim().parse().unwrap_or(0);
+                vec![Command::infer(vec![ContextItem::event(id)], None)]
             } else if let Some(before) = text.strip_prefix("/query ") {
                 vec![Command::query("homework", "due_soon", json!({ "before": before.trim() }))]
             } else {
@@ -93,6 +112,7 @@ mod tests {
             body: EventBody::UserMessage {
                 conversation: "main".into(),
                 text: text.into(),
+                shared: None,
             },
         }
     }

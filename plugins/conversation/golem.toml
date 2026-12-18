@@ -1,0 +1,18 @@
+name = "conversation"
+description = "主對話：使用者的每則訊息開一輪助理，回覆即時顯示在對話裡"
+
+[subscribes]
+events = ["UserMessage"]
+topics = []
+
+[uses]
+tools = []
+agent = true
+ask = false
+infer = false
+timers = false
+tell = true
+emits = []
+queries = []
+# 一輪能用所有 plugin 提供的工具。只有對話 plugin 能宣告。工具伺服器在第 3 步。
+all_plugin_tools = true

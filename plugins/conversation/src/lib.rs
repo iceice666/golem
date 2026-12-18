@@ -1,0 +1,173 @@
+//! The conversation plugin. It is the first plugin, and the core repo keeps
+//! this copy as the base that a rollback can always return to.
+//!
+//! - A `UserMessage` starts one run of the assistant. Its context is the
+//!   instruction, memory, the history of the conversation and the message.
+//!   The run continues the conversation's session, and the core shows the
+//!   reply in the conversation while it is written.
+//! - The run's `CommandDone` comes back. The plugin records the turn. If the
+//!   run failed, it says so in the conversation.
+//!
+//! The state keeps only references (event and command ids). The text stays in
+//! the event log.
+
+use golem_sdk::{
+    plugin, AgentRun, Command, CommandId, CommandResult, ContextItem, ConversationId, Event,
+    EventBody, EventId,
+};
+use serde::{Deserialize, Serialize};
+
+const INSTRUCTION: &str = "你是 Golem，使用者的個人助理。用使用者的語言回答，簡短、直接。\
+不知道的事就說不知道。";
+
+/// How much history goes into a new session, in characters.
+const HISTORY_BUDGET: u64 = 40_000;
+
+/// The state keeps the last turns only. The event log keeps all of them.
+const MAX_TURNS: usize = 200;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct State {
+    pub turns: Vec<Turn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    pub conversation: ConversationId,
+    /// The `UserMessage` that started the turn.
+    pub message: EventId,
+    /// The `RunAgent` command.
+    pub run: CommandId,
+    pub status: Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Running,
+    Done,
+    Failed,
+}
+
+/// The id that the core gives the `index`-th command of this update.
+fn command_id(event: EventId, index: usize) -> CommandId {
+    format!("{event}/conversation/{index}")
+}
+
+pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
+    match event.body {
+        EventBody::UserMessage { conversation, .. } => {
+            let context = vec![
+                ContextItem::instruction(INSTRUCTION),
+                ContextItem::memory(),
+                ContextItem::history(&conversation, HISTORY_BUDGET),
+                ContextItem::event(event.id),
+            ];
+            let run = AgentRun::chat(context, &conversation, &conversation);
+            state.turns.push(Turn {
+                conversation,
+                message: event.id,
+                run: command_id(event.id, 0),
+                status: Status::Running,
+            });
+            if state.turns.len() > MAX_TURNS {
+                state.turns.remove(0);
+            }
+            (state, vec![Command::run_agent(run)])
+        }
+        EventBody::CommandDone { command, result } => {
+            let Some(turn) = state.turns.iter_mut().find(|t| t.run == command) else {
+                return (state, vec![]);
+            };
+            match result {
+                CommandResult::Ok(_) => {
+                    turn.status = Status::Done;
+                    (state, vec![])
+                }
+                CommandResult::Error(e) => {
+                    turn.status = Status::Failed;
+                    let text = format!("這一輪沒有完成：{e}");
+                    let conversation = turn.conversation.clone();
+                    (state, vec![Command::tell(conversation, text)])
+                }
+            }
+        }
+        _ => (state, vec![]),
+    }
+}
+
+plugin!(State, update);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_sdk::{json, Origin};
+
+    fn event(id: EventId, body: EventBody) -> Event {
+        Event {
+            id,
+            cause: None,
+            origin: Origin::FromUser,
+            at: "2026-12-18T09:00:00Z".into(),
+            body,
+        }
+    }
+
+    fn message(id: EventId, text: &str) -> Event {
+        event(
+            id,
+            EventBody::UserMessage {
+                conversation: "main".into(),
+                text: text.into(),
+                shared: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_message_starts_a_run() {
+        let (state, commands) = update(State::default(), message(12, "hi"));
+        let Command::RunAgent { run } = &commands[0] else {
+            panic!("expected RunAgent, got {commands:?}");
+        };
+        assert_eq!(run.session.as_deref(), Some("main"));
+        assert_eq!(run.stream_to.as_deref(), Some("main"));
+        assert_eq!(run.context.last(), Some(&ContextItem::event(12)));
+        assert_eq!(state.turns[0].run, "12/conversation/0");
+        assert_eq!(state.turns[0].status, Status::Running);
+    }
+
+    #[test]
+    fn a_finished_run_is_recorded() {
+        let (state, _) = update(State::default(), message(12, "hi"));
+        let done = event(
+            14,
+            EventBody::CommandDone {
+                command: "12/conversation/0".into(),
+                result: CommandResult::Ok(
+                    json!({ "text": "hello", "output": null, "session": "main" }),
+                ),
+            },
+        );
+        let (state, commands) = update(state, done);
+        assert!(commands.is_empty());
+        assert_eq!(state.turns[0].status, Status::Done);
+    }
+
+    #[test]
+    fn a_failed_run_is_told() {
+        let (state, _) = update(State::default(), message(12, "hi"));
+        let done = event(
+            14,
+            EventBody::CommandDone {
+                command: "12/conversation/0".into(),
+                result: CommandResult::Error("timeout".into()),
+            },
+        );
+        let (state, commands) = update(state, done);
+        assert_eq!(state.turns[0].status, Status::Failed);
+        assert_eq!(
+            commands,
+            vec![Command::tell("main", "這一輪沒有完成：timeout")]
+        );
+    }
+}

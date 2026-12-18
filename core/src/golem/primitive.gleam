@@ -3,7 +3,7 @@
 
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json.{type Json}
-import gleam/option.{type Option}
+import gleam/option.{type Option, None}
 import golem/value.{type Value}
 
 pub type EventId =
@@ -52,13 +52,25 @@ pub type Origin {
 }
 
 pub type EventBody {
-  UserMessage(conversation: ConversationId, text: String)
+  /// `text` is what the user typed. `shared` is what they shared into Golem
+  /// from another app. The core keeps the two apart: the shared part was not
+  /// written by the user, so its source is `SharedByUser`.
+  UserMessage(
+    conversation: ConversationId,
+    text: String,
+    shared: Option(Shared),
+  )
   UserAction(source: ActionSource, value: Value)
   ToolCalled(call: CallId, tool: String, args: Value)
   CommandDone(command: CommandId, result: Result(Value, String))
   TimerFired(name: String, payload: Value)
   FeedItem(feed: String, item: Value)
   Emitted(topic: String, payload: Value)
+}
+
+/// Content shared from another app (Web Share Target). Every field may be absent.
+pub type Shared {
+  Shared(title: Option(String), text: Option(String), url: Option(String))
 }
 
 pub type ActionSource {
@@ -188,10 +200,11 @@ pub fn result_to_json(result: Result(Value, String)) -> Json {
 pub fn body_to_json(body: EventBody) -> Json {
   let name = event_name(body)
   case body {
-    UserMessage(conversation, text) ->
+    UserMessage(conversation, text, shared) ->
       tagged(name, [
         #("conversation", json.string(conversation)),
         #("text", json.string(text)),
+        #("shared", json.nullable(shared, shared_to_json)),
       ])
     UserAction(source, value) ->
       tagged(name, [
@@ -219,6 +232,14 @@ pub fn body_to_json(body: EventBody) -> Json {
     Emitted(topic, payload) ->
       tagged(name, [#("topic", json.string(topic)), #("payload", v(payload))])
   }
+}
+
+fn shared_to_json(shared: Shared) -> Json {
+  json.object([
+    #("title", json.nullable(shared.title, json.string)),
+    #("text", json.nullable(shared.text, json.string)),
+    #("url", json.nullable(shared.url, json.string)),
+  ])
 }
 
 pub fn command_to_json(command: Command) -> Json {
@@ -364,7 +385,13 @@ pub fn body_decoder() -> Decoder(EventBody) {
     "UserMessage" -> {
       use conversation <- decode.field("conversation", decode.string)
       use text <- decode.field("text", decode.string)
-      decode.success(UserMessage(conversation:, text:))
+      // Events written before step 2 have no `shared`.
+      use shared <- decode.optional_field(
+        "shared",
+        None,
+        decode.optional(shared_decoder()),
+      )
+      decode.success(UserMessage(conversation:, text:, shared:))
     }
     "UserAction" -> {
       use source <- decode.field("source", source_decoder())
@@ -399,6 +426,13 @@ pub fn body_decoder() -> Decoder(EventBody) {
     }
     other -> unknown("Event", other, zero)
   }
+}
+
+fn shared_decoder() -> Decoder(Shared) {
+  use title <- decode.field("title", decode.optional(decode.string))
+  use text <- decode.field("text", decode.optional(decode.string))
+  use url <- decode.field("url", decode.optional(decode.string))
+  decode.success(Shared(title:, text:, url:))
 }
 
 fn source_decoder() -> Decoder(ActionSource) {

@@ -4,6 +4,7 @@
 
 import gleam/dict.{type Dict}
 import gleam/list
+import gleam/option
 import gleam/result
 import gleam/set.{type Set}
 import gleam/string
@@ -111,7 +112,8 @@ fn check(ok: Bool, message: String, next: fn() -> Result(a, String)) {
   }
 }
 
-fn valid_name(name: String) -> Bool {
+/// Lowercase letters, digits, `_` and `-`. Plugin, tool and session names.
+pub fn valid_name(name: String) -> Bool {
   name != ""
   && string.to_graphemes(name)
   |> list.all(fn(c) {
@@ -195,7 +197,14 @@ pub fn allows(manifest: Manifest, command: Command) -> Result(Nil, String) {
   case command {
     primitive.UseTool(tool:, ..) ->
       need(set.contains(uses.tools, tool), "uses.tools = [\"" <> tool <> "\"]")
-    primitive.RunAgent(..) -> need(uses.agent, "uses.agent = true")
+    primitive.RunAgent(run) ->
+      case run.stream_to, manifest.name == conversation_plugin {
+        // A run's reply shows in the conversation and becomes the assistant's
+        // words in its history, so only the conversation plugin may do that.
+        option.Some(_), False ->
+          Error(manifest.name <> " may not stream to a conversation")
+        _, _ -> need(uses.agent, "uses.agent = true")
+      }
     primitive.AskUser(..) -> need(uses.ask, "uses.ask = true")
     primitive.Infer(..) -> need(uses.infer, "uses.infer = true")
     primitive.Tell(..) -> need(uses.tell, "uses.tell = true")

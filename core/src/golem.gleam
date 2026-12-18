@@ -1,13 +1,16 @@
 //// Golem command line.
 ////
-////     gleam run -- dev [--db PATH] [PLUGIN_DIR ...]
+////     gleam run -- dev [--db PATH] [--config PATH] [PLUGIN_DIR ...]
 ////     gleam run -- log [--db PATH] [--after SEQ]
 ////     gleam run -- trace [--db PATH] COMMAND_ID
 ////     gleam run -- replay [--db PATH] PLUGIN
 ////     gleam run -- plugins [--db PATH]
 ////
 //// `dev` installs the plugins in the given folders, starts the core, and reads
-//// lines from standard input as messages in the main conversation.
+//// lines from standard input as messages in the main conversation. If no
+//// conversation plugin is installed, it installs the base copy from
+//// `../plugins/conversation`. With `[http]` in the config, it also serves
+//// `POST /share`.
 
 import argv
 import gleam/erlang/process
@@ -15,9 +18,12 @@ import gleam/int
 import gleam/io
 import gleam/list
 
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import golem/config
 import golem/core
+import golem/http
 import golem/manifest
 import golem/primitive
 import golem/store
@@ -25,9 +31,10 @@ import golem/trace
 import simplifile
 
 pub fn main() -> Nil {
-  let #(db, args) = db_flag(argv.load().arguments, "golem.db", [])
+  let #(db, config_path, args) =
+    flags(argv.load().arguments, "golem.db", "", [])
   let result = case args {
-    ["dev", ..dirs] -> dev(db, dirs)
+    ["dev", ..dirs] -> dev(db, config_path, dirs)
     ["log"] -> log(db, 0)
     ["log", "--after", seq] -> log(db, int.parse(seq) |> result.unwrap(0))
     ["trace", id] ->
@@ -44,21 +51,25 @@ pub fn main() -> Nil {
 
 const usage =
   "usage:
-  gleam run -- dev [--db PATH] [PLUGIN_DIR ...]
+  gleam run -- dev [--db PATH] [--config PATH] [PLUGIN_DIR ...]
   gleam run -- log [--db PATH] [--after SEQ]
   gleam run -- trace [--db PATH] COMMAND_ID
   gleam run -- replay [--db PATH] PLUGIN
   gleam run -- plugins [--db PATH]"
 
-fn db_flag(args: List(String), db: String, rest: List(String)) {
+fn flags(args: List(String), db: String, config: String, rest: List(String)) {
   case args {
-    ["--db", path, ..tail] -> db_flag(tail, path, rest)
-    [arg, ..tail] -> db_flag(tail, db, [arg, ..rest])
-    [] -> #(db, list.reverse(rest))
+    ["--db", path, ..tail] -> flags(tail, path, config, rest)
+    ["--config", path, ..tail] -> flags(tail, db, path, rest)
+    [arg, ..tail] -> flags(tail, db, config, [arg, ..rest])
+    [] -> #(db, config, list.reverse(rest))
   }
 }
 
-fn with_store(path: String, f: fn(store.Store) -> Result(Nil, String)) {
+/// The base copy of the conversation plugin, in the core repo.
+const base_conversation = "../plugins/conversation"
+
+fn with_store(path: String, f: fn(store.Store) -> Result(a, String)) {
   use s <- result.try(store.open(path))
   let out = f(s)
   store.close(s)
@@ -133,8 +144,17 @@ pub fn read_plugin(dir: String) -> Result(#(String, BitArray), String) {
   Ok(#(text, bytes))
 }
 
-fn dev(db: String, dirs: List(String)) -> Result(Nil, String) {
-  use c <- result.try(core.start(db))
+fn dev(
+  db: String,
+  config_path: String,
+  dirs: List(String),
+) -> Result(Nil, String) {
+  use settings <- result.try(case config_path {
+    "" -> Ok(config.default())
+    path -> config.load(path)
+  })
+  io.println(config.describe(settings))
+  use c <- result.try(core.start_with(db, settings))
   // Only the process that makes a Subject can receive on it, so the printer
   // makes its own and hands it to the core.
   process.spawn(fn() {
@@ -150,6 +170,28 @@ fn dev(db: String, dirs: List(String)) -> Result(Nil, String) {
       Ok(Nil)
     }),
   )
+  let has_conversation =
+    with_store(db, fn(s) {
+      Ok(store.plugin(s, manifest.conversation_plugin) |> result.is_ok)
+    })
+    |> result.unwrap(False)
+  use _ <- result.try(case has_conversation {
+    True -> Ok(Nil)
+    False -> {
+      use #(text, bytes) <- result.try(read_plugin(base_conversation))
+      use version <- result.try(core.install(c, text, bytes, "base"))
+      io.println("loaded the base conversation plugin as " <> version)
+      Ok(Nil)
+    }
+  })
+  use _ <- result.try(case settings.http {
+    Some(h) -> {
+      use _ <- result.try(http.start(c, h))
+      io.println("POST /share on 127.0.0.1:" <> int.to_string(h.port))
+      Ok(Nil)
+    }
+    None -> Ok(Nil)
+  })
   io.println(
     "Type a message for the main conversation. Commands: :log, :trace ID, :replay PLUGIN, :plugins, :quit",
   )
@@ -181,6 +223,14 @@ fn print_notices(notices: process.Subject(core.Notice)) -> Nil {
       io.println("? waiting for you: " <> command <> " " <> summary)
     core.Uncertain(command:, summary:, ..) ->
       io.println("? not sure whether this ran: " <> command <> " " <> summary)
+    core.Streamed(text:, ..) -> io.print(text)
+    core.RunFinished(command:, conversation:, result:) ->
+      case conversation, result {
+        Some(_), Ok(_) -> io.println("    [" <> command <> "]")
+        None, Ok(text) -> io.println("~ " <> command <> " done: " <> text)
+        _, Error(e) ->
+          io.println("\n! " <> command <> " failed: " <> first_line(e))
+      }
   }
   print_notices(notices)
 }

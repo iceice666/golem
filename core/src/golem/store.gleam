@@ -3,8 +3,11 @@
 //// - `log` is the event log. It is the only source of truth and only grows.
 //// - `plugins` holds each plugin's approved declaration, version and latest state.
 //// - `snapshots` holds a plugin's state from before each new version was loaded.
-//// - `event_targets`, `commands` and `timers` are indexes that the core can
-////   rebuild from the log. They make restart and timers simple.
+//// - `event_targets`, `commands`, `timers` and `conversation_items` are
+////   indexes that the core can rebuild from the log. They make restart,
+////   timers and history simple.
+//// - `sessions` maps a session name to the backend's session id and the run
+////   labels that carry over. The backend session is only a cache.
 ////
 //// Only the core process writes, so writes never interleave.
 
@@ -85,6 +88,22 @@ CREATE TABLE IF NOT EXISTS timers (
   payload TEXT NOT NULL,
   cause INTEGER NOT NULL,
   PRIMARY KEY (plugin, name)
+);
+CREATE TABLE IF NOT EXISTS conversation_items (
+  conversation TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  anchor INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  PRIMARY KEY (conversation, seq)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  name TEXT PRIMARY KEY,
+  backend_session TEXT NOT NULL,
+  private INTEGER NOT NULL,
+  untrusted INTEGER NOT NULL,
+  sent_upto INTEGER NOT NULL,
+  sent_anchor INTEGER NOT NULL
 );
 "
 
@@ -195,6 +214,11 @@ pub fn append(
     ],
   )
   seq
+}
+
+/// The sequence number of the last record in the log.
+pub fn last_seq(store: Store) -> Int {
+  next_seq(store) - 1
 }
 
 pub fn records(store: Store, after: Int, limit: Int) -> List(Record) {
@@ -599,6 +623,201 @@ pub fn delete_timer(store: Store, plugin: String, name: String) -> Nil {
     sqlight.text(plugin),
     sqlight.text(name),
   ])
+}
+
+pub fn command(store: Store, id: String) -> Result(QueuedCommand, Nil) {
+  query(
+    store,
+    "SELECT id, plugin, event, body FROM commands WHERE id = ?",
+    [sqlight.text(id)],
+    {
+      use id <- decode.field(0, decode.string)
+      use plugin <- decode.field(1, decode.string)
+      use event <- decode.field(2, decode.int)
+      use body <- decode.field(3, decode.string)
+      let assert Ok(command) = json.parse(body, primitive.command_decoder())
+      decode.success(QueuedCommand(id:, plugin:, event:, command:))
+    },
+  )
+  |> list.first
+}
+
+// ---------------------------------------------------------- conversations
+
+/// One entry in a conversation's history. The text stays in the log; `ref`
+/// says where.
+pub type ItemKind {
+  /// A `UserMessage`. `ref` is its event id.
+  UserItem
+  /// The reply of a run that streamed to the conversation. `ref` is the id of
+  /// its `CommandDone` event.
+  ReplyItem
+  /// A `Tell`. `ref` is the command id.
+  TellItem
+}
+
+/// `seq` is where the item is in the log. `anchor` is the event that the item
+/// answers: the message itself for a `UserItem`, the event whose update
+/// returned the command for the others. History is in `anchor` order, so a
+/// reply comes right after the message it answers.
+pub type ConversationItem {
+  ConversationItem(seq: Int, anchor: Int, kind: ItemKind, ref: String)
+}
+
+fn kind_name(kind: ItemKind) -> String {
+  case kind {
+    UserItem -> "user"
+    ReplyItem -> "reply"
+    TellItem -> "tell"
+  }
+}
+
+pub fn add_conversation_item(
+  store: Store,
+  conversation: String,
+  seq: Int,
+  anchor: Int,
+  kind: ItemKind,
+  ref: String,
+) -> Nil {
+  exec(
+    store,
+    "INSERT OR IGNORE INTO conversation_items (conversation, seq, anchor, kind, ref) VALUES (?, ?, ?, ?, ?)",
+    [
+      sqlight.text(conversation),
+      sqlight.int(seq),
+      sqlight.int(anchor),
+      sqlight.text(kind_name(kind)),
+      sqlight.text(ref),
+    ],
+  )
+}
+
+/// The items of a conversation, oldest first.
+pub fn conversation_items(
+  store: Store,
+  conversation: String,
+) -> List(ConversationItem) {
+  query(
+    store,
+    "SELECT seq, anchor, kind, ref FROM conversation_items WHERE conversation = ? ORDER BY anchor, seq",
+    [sqlight.text(conversation)],
+    {
+      use seq <- decode.field(0, decode.int)
+      use anchor <- decode.field(1, decode.int)
+      use kind <- decode.field(2, decode.string)
+      use ref <- decode.field(3, decode.string)
+      let kind = case kind {
+        "reply" -> ReplyItem
+        "tell" -> TellItem
+        _ -> UserItem
+      }
+      decode.success(ConversationItem(seq:, anchor:, kind:, ref:))
+    },
+  )
+}
+
+/// Whether `event` was sent to `plugin`.
+pub fn sent_to(store: Store, event: Int, plugin: String) -> Bool {
+  query(
+    store,
+    "SELECT 1 FROM event_targets WHERE event = ? AND plugin = ?",
+    [sqlight.int(event), sqlight.text(plugin)],
+    decode.success(Nil),
+  )
+  != []
+}
+
+/// The labels of a run (`RunAgent` or `Infer`), from its first `AgentStep`.
+/// `#(private, untrusted)`. A run that has no record counts as both.
+pub fn run_labels(store: Store, command: String) -> #(Bool, Bool) {
+  let labels =
+    query(
+      store,
+      "SELECT data FROM log WHERE command = ? AND kind = 'AgentStep' ORDER BY seq LIMIT 1",
+      [sqlight.text(command)],
+      {
+        use data <- decode.field(0, decode.string)
+        decode.success(data)
+      },
+    )
+    |> list.first
+    |> result.try(fn(data) {
+      json.parse(data, {
+        use private <- decode.subfield(["data", "private"], decode.bool)
+        use untrusted <- decode.subfield(["data", "untrusted"], decode.bool)
+        decode.success(#(private, untrusted))
+      })
+      |> result.replace_error(Nil)
+    })
+  result.unwrap(labels, #(True, True))
+}
+
+// --------------------------------------------------------------- sessions
+
+pub type Session {
+  Session(
+    name: String,
+    /// The backend's session id. Empty when there is none yet, or it was lost.
+    backend_session: String,
+    /// The run labels. They only turn on, and the next run starts with them.
+    private: Bool,
+    untrusted: Bool,
+    /// The backend session has seen the history items logged up to
+    /// `sent_upto`, except those whose anchor is `sent_anchor` or later: the
+    /// last run left those out, because they came with or after its input.
+    sent_upto: Int,
+    sent_anchor: Int,
+  )
+}
+
+pub fn session(store: Store, name: String) -> Result(Session, Nil) {
+  query(
+    store,
+    "SELECT name, backend_session, private, untrusted, sent_upto, sent_anchor FROM sessions WHERE name = ?",
+    [sqlight.text(name)],
+    {
+      use name <- decode.field(0, decode.string)
+      use backend_session <- decode.field(1, decode.string)
+      use private <- decode.field(2, decode.int)
+      use untrusted <- decode.field(3, decode.int)
+      use sent_upto <- decode.field(4, decode.int)
+      use sent_anchor <- decode.field(5, decode.int)
+      decode.success(Session(
+        name:,
+        backend_session:,
+        private: private == 1,
+        untrusted: untrusted == 1,
+        sent_upto:,
+        sent_anchor:,
+      ))
+    },
+  )
+  |> list.first
+}
+
+pub fn put_session(store: Store, session: Session) -> Nil {
+  let flag = fn(b) {
+    case b {
+      True -> sqlight.int(1)
+      False -> sqlight.int(0)
+    }
+  }
+  exec(
+    store,
+    "INSERT INTO sessions (name, backend_session, private, untrusted, sent_upto, sent_anchor) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET backend_session = excluded.backend_session,
+       private = excluded.private, untrusted = excluded.untrusted,
+       sent_upto = excluded.sent_upto, sent_anchor = excluded.sent_anchor",
+    [
+      sqlight.text(session.name),
+      sqlight.text(session.backend_session),
+      flag(session.private),
+      flag(session.untrusted),
+      sqlight.int(session.sent_upto),
+      sqlight.int(session.sent_anchor),
+    ],
+  )
 }
 
 pub fn count(store: Store, table: String) -> Int {
