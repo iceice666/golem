@@ -71,7 +71,10 @@ pub enum EventBody {
         shared: Option<Shared>,
     },
     /// The user answered a card, or pressed something in the plugin's view.
-    UserAction { source: ActionSource, value: Value },
+    UserAction {
+        source: ActionSource,
+        value: Value,
+    },
     /// The assistant called a tool that this plugin provides. Answer with `Command::Reply`.
     ToolCalled {
         call: CallId,
@@ -82,11 +85,20 @@ pub enum EventBody {
         command: CommandId,
         result: CommandResult,
     },
-    TimerFired { name: String, payload: Value },
+    TimerFired {
+        name: String,
+        payload: Value,
+    },
     /// New data from a connector.
-    FeedItem { feed: FeedId, item: Value },
+    FeedItem {
+        feed: FeedId,
+        item: Value,
+    },
     /// Sent by another plugin with `Command::Emit`.
-    Emitted { topic: String, payload: Value },
+    Emitted {
+        topic: String,
+        payload: Value,
+    },
 }
 
 /// Content shared from another app. Every field may be absent.
@@ -214,14 +226,20 @@ pub enum Place {
 #[serde(tag = "type")]
 pub enum ContextItem {
     /// An instruction written in the plugin's code.
-    Instruction { text: String },
+    Instruction {
+        text: String,
+    },
     History {
         conversation: ConversationId,
         budget: u64,
     },
-    Memory { select: MemorySelect },
+    Memory {
+        select: MemorySelect,
+    },
     /// The content of an event, for example the result of a `gmail.read`.
-    EventContent { event: EventId },
+    EventContent {
+        event: EventId,
+    },
 }
 
 impl ContextItem {

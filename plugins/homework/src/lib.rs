@@ -19,7 +19,10 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
     match event.body {
         EventBody::ToolCalled { call, tool, args } if tool == "add" => {
             let Ok(item) = serde_json::from_value::<Item>(args) else {
-                return (state, vec![Command::reply(call, json!({ "error": "格式不對" }))]);
+                return (
+                    state,
+                    vec![Command::reply(call, json!({ "error": "格式不對" }))],
+                );
             };
             let mut commands = vec![Command::reply(call, json!({ "ok": true }))];
             if let Some(due) = &item.due {

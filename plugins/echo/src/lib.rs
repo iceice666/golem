@@ -40,9 +40,14 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
             state.count += 1;
             state.last = Some(text.clone());
             let commands = if text == "/forbidden" {
-                vec![Command::use_tool("gmail.send", json!({ "to": "someone@example.com" }))]
+                vec![Command::use_tool(
+                    "gmail.send",
+                    json!({ "to": "someone@example.com" }),
+                )]
             } else if text == "/many" {
-                (0..40).map(|i| Command::tell(&conversation, format!("{i}"))).collect()
+                (0..40)
+                    .map(|i| Command::tell(&conversation, format!("{i}")))
+                    .collect()
             } else if let Some(at) = text.strip_prefix("/timer ") {
                 vec![
                     Command::set_timer("echo", at.trim(), json!({ "set_at": event.at })),
@@ -51,7 +56,9 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
             } else if text.starts_with("/infer ") {
                 vec![Command::infer(
                     vec![
-                        ContextItem::instruction("Answer the question in the message in one short sentence."),
+                        ContextItem::instruction(
+                            "Answer the question in the message in one short sentence.",
+                        ),
                         ContextItem::event(event.id),
                     ],
                     Some(json!({
@@ -64,7 +71,11 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
                 let id = id.trim().parse().unwrap_or(0);
                 vec![Command::infer(vec![ContextItem::event(id)], None)]
             } else if let Some(before) = text.strip_prefix("/query ") {
-                vec![Command::query("homework", "due_soon", json!({ "before": before.trim() }))]
+                vec![Command::query(
+                    "homework",
+                    "due_soon",
+                    json!({ "before": before.trim() }),
+                )]
             } else {
                 vec![
                     Command::tell(&conversation, format!("#{} 你說了：{}", state.count, text)),
@@ -135,7 +146,11 @@ mod tests {
         let (_, commands) = update(State::default(), message("/timer 2026-12-18T09:01:00Z"));
         assert_eq!(
             commands[0],
-            Command::set_timer("echo", "2026-12-18T09:01:00Z", json!({ "set_at": "2026-12-18T09:00:00Z" }))
+            Command::set_timer(
+                "echo",
+                "2026-12-18T09:01:00Z",
+                json!({ "set_at": "2026-12-18T09:00:00Z" })
+            )
         );
     }
 }

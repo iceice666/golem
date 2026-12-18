@@ -22,7 +22,8 @@ fn input(ptr: u32, len: u32) -> &'static [u8] {
 }
 
 fn output(value: &Value) -> u64 {
-    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| br#"{"error":"output is not JSON"}"#.to_vec());
+    let bytes =
+        serde_json::to_vec(value).unwrap_or_else(|_| br#"{"error":"output is not JSON"}"#.to_vec());
     let bytes = bytes.into_boxed_slice();
     let len = bytes.len() as u64;
     let ptr = Box::into_raw(bytes) as *mut u8 as usize as u64;

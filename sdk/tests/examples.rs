@@ -7,14 +7,16 @@ use std::fs;
 use std::path::Path;
 
 fn round_trip<T: Serialize + DeserializeOwned>(dir: &str) -> usize {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../schema/examples").join(dir);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../schema/examples")
+        .join(dir);
     let mut count = 0;
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let text = fs::read_to_string(&path).unwrap();
         let original: Value = serde_json::from_str(&text).unwrap();
-        let parsed: T = serde_json::from_str(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let parsed: T =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let written = serde_json::to_value(&parsed).unwrap();
         assert_eq!(original, written, "{}", path.display());
         count += 1;
