@@ -249,14 +249,19 @@ fn dev(
   })
   use _ <- result.try(case settings.http {
     Some(h) -> {
-      use _ <- result.try(http.start(c, h))
-      io.println("POST /share on 127.0.0.1:" <> int.to_string(h.port))
+      use port <- result.try(http.start(c, h, settings.nodes))
+      io.println("POST /share on 127.0.0.1:" <> int.to_string(port))
       Ok(Nil)
     }
-    None -> Ok(Nil)
+    // Nodes connect to the HTTP server: without it, none can.
+    None ->
+      case settings.nodes.nodes {
+        [] -> Ok(Nil)
+        _ -> Error("[nodes] needs [http]: nodes connect to GET /node")
+      }
   })
   io.println(
-    "Type a message for the main conversation. Commands: :cards, :answer ID CHOICE, :held, :log, :trace ID, :replay PLUGIN, :plugins, :rollback PLUGIN, :memory [SUBJECT], :quit",
+    "Type a message for the main conversation. Commands: :cards, :answer ID CHOICE, :held, :log, :trace ID, :replay PLUGIN, :plugins, :rollback PLUGIN, :memory [SUBJECT], :sessions, :session NODE FOLDER TASK, :next SESSION TASK, :in TOPIC TASK, :topic NAME NODE FOLDER, :stop RUN, :quit",
   )
   repl(c, db)
   core.stop(c)
@@ -369,6 +374,73 @@ fn repl(c: core.Core, db: String) -> Nil {
                 Ok(text) -> io.println(text)
                 Error(e) -> io.println("! " <> e)
               }
+            ":sessions" -> io.println(core.work_overview(c))
+            ":session " <> rest ->
+              case string.split(string.trim(rest), " ") {
+                [node, folder, ..task] ->
+                  started(core.start_work(
+                    c,
+                    core.WorkRequest(
+                      node:,
+                      folder:,
+                      task: string.join(task, " "),
+                      topic: None,
+                      session: None,
+                      by: "user",
+                    ),
+                  ))
+                _ -> io.println("! :session NODE FOLDER TASK")
+              }
+            ":next " <> rest ->
+              case string.split_once(string.trim(rest), " ") {
+                Ok(#(session, task)) ->
+                  started(core.start_work(
+                    c,
+                    core.WorkRequest(
+                      node: "",
+                      folder: "",
+                      task:,
+                      topic: None,
+                      session: Some(session),
+                      by: "user",
+                    ),
+                  ))
+                Error(Nil) -> io.println("! :next SESSION TASK")
+              }
+            ":in " <> rest ->
+              case string.split_once(string.trim(rest), " ") {
+                Ok(#(name, task)) ->
+                  case core.topic(c, name) {
+                    Error(Nil) -> io.println("! no topic named " <> name)
+                    Ok(t) ->
+                      started(core.start_work(
+                        c,
+                        core.WorkRequest(
+                          node: t.node,
+                          folder: t.folder,
+                          task:,
+                          topic: Some(t.name),
+                          session: None,
+                          by: "user",
+                        ),
+                      ))
+                  }
+                Error(Nil) -> io.println("! :in TOPIC TASK")
+              }
+            ":topic " <> rest ->
+              case string.split(string.trim(rest), " ") {
+                [name, node, folder] ->
+                  case core.set_topic(c, name, node, folder) {
+                    Ok(id) -> io.println("topic " <> id)
+                    Error(e) -> io.println("! " <> e)
+                  }
+                _ -> io.println("! :topic NAME NODE FOLDER")
+              }
+            ":stop " <> run ->
+              case core.stop_work(c, string.trim(run)) {
+                Ok(Nil) -> io.println("stopped " <> string.trim(run))
+                Error(e) -> io.println("! " <> e)
+              }
             ":plugins" -> {
               let _ = with_store(db, fn(s) { Ok(list_plugins(s)) })
               Nil
@@ -395,5 +467,12 @@ fn repl(c: core.Core, db: String) -> Nil {
         }
       }
     }
+  }
+}
+
+fn started(result: Result(#(String, String), String)) -> Nil {
+  case result {
+    Ok(#(session, run)) -> io.println("started " <> run <> " in " <> session)
+    Error(e) -> io.println("! " <> e)
   }
 }

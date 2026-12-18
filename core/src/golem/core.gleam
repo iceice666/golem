@@ -54,6 +54,7 @@ import golem/toolserver
 import golem/trace
 import golem/value.{type Value}
 import golem/wasm
+import golem/work
 import simplifile
 
 // ------------------------------------------------------------------ types
@@ -190,6 +191,29 @@ pub opaque type Message {
   Seen(commands: List(String), reply: Subject(Nil))
   Listen(Subject(Notice))
   Shutdown(reply: Subject(Nil))
+  NodeHello(
+    node: String,
+    conn: String,
+    out: Subject(work.ToNode),
+    folders: List(String),
+  )
+  NodeSaid(node: String, conn: String, message: work.FromNode)
+  NodeGone(node: String, conn: String)
+  StartWork(
+    request: WorkRequest,
+    cause: Option(Int),
+    reply: fn(Result(#(String, String), String)) -> Nil,
+  )
+  StopWork(run: String, reply: Subject(Result(Nil, String)))
+  WorkTimeout(run: String)
+  WorkOverview(reply: Subject(String))
+  SetTopic(
+    name: String,
+    node: String,
+    folder: String,
+    reply: Subject(Result(String, String)),
+  )
+  ReadTopic(name: String, reply: Subject(Result(store.Topic, Nil)))
 }
 
 /// A tool that a run can call, by its name on the tool server.
@@ -289,6 +313,47 @@ type State {
     /// Runs the writes to the plugin repo's `main` one at a time, in the
     /// order they were sent, outside the core's loop.
     repo_writer: Subject(fn() -> Nil),
+    /// The nodes connected now, by name.
+    nodes: Dict(String, NodeLink),
+    /// Work session tasks going on, by run id.
+    work: Dict(String, WorkGoing),
+  )
+}
+
+/// A node's connection: one WebSocket, known by `conn`.
+type NodeLink {
+  NodeLink(
+    conn: String,
+    out: Subject(work.ToNode),
+    folders: List(String),
+    since: String,
+  )
+}
+
+/// A task that runs on a node.
+type WorkGoing {
+  WorkGoing(
+    run: store.WorkRun,
+    node: String,
+    conn: String,
+    /// The backend session this task uses; the work session keeps it if the
+    /// task ends well.
+    backend_session: String,
+    final: Option(claude.Final),
+    steps: Int,
+  )
+}
+
+/// A task for a work session: a new session (`node`, `folder`, `topic`), or
+/// the next task of `session`. `by` is user, assistant or plugin:<name>.
+pub type WorkRequest {
+  WorkRequest(
+    node: String,
+    folder: String,
+    task: String,
+    topic: Option(String),
+    session: Option(String),
+    by: String,
   )
 }
 
@@ -339,6 +404,8 @@ pub fn start_with(path: String, config: Config) -> Result(Core, String) {
         calls: dict.new(),
         shadows: dict.new(),
         repo_writer:,
+        nodes: dict.new(),
+        work: dict.new(),
       )
     use state <- result.try(load_plugins(state))
     let state = recover(state)
@@ -384,6 +451,68 @@ pub fn memory_view(core: Core, subject: String) -> Result(String, String) {
 /// A change the user makes on the memory page.
 pub fn edit_memory(core: Core, edit: memory.Edit) -> Result(Nil, String) {
   process.call(core, 10_000, MemoryEdit(edit, _))
+}
+
+// ------------------------------------------------------- nodes and work
+
+/// A node connected (its first message). `conn` tells its connections apart.
+pub fn node_hello(
+  core: Core,
+  node: String,
+  conn: String,
+  out: Subject(work.ToNode),
+  folders: List(String),
+) -> Nil {
+  process.send(core, NodeHello(node, conn, out, folders))
+}
+
+pub fn node_said(
+  core: Core,
+  node: String,
+  conn: String,
+  message: work.FromNode,
+) -> Nil {
+  process.send(core, NodeSaid(node, conn, message))
+}
+
+pub fn node_gone(core: Core, node: String, conn: String) -> Nil {
+  process.send(core, NodeGone(node, conn))
+}
+
+/// Start a task in a work session, by the user's own action: no card.
+/// Returns the session and the run.
+pub fn start_work(
+  core: Core,
+  request: WorkRequest,
+) -> Result(#(String, String), String) {
+  let reply = process.new_subject()
+  process.send(core, StartWork(request, None, fn(r) { process.send(reply, r) }))
+  process.receive(reply, 10_000) |> result.unwrap(Error("the core is busy"))
+}
+
+/// Stop a task that is going on (the user).
+pub fn stop_work(core: Core, run: String) -> Result(Nil, String) {
+  process.call(core, 10_000, StopWork(run, _))
+}
+
+/// The nodes, the topics and their sessions, as text.
+pub fn work_overview(core: Core) -> String {
+  process.call(core, 10_000, WorkOverview)
+}
+
+/// Make or change a topic (the user): the machine and folder its sessions
+/// usually use.
+pub fn set_topic(
+  core: Core,
+  name: String,
+  node: String,
+  folder: String,
+) -> Result(String, String) {
+  process.call(core, 10_000, SetTopic(name, node, folder, _))
+}
+
+pub fn topic(core: Core, name: String) -> Result(store.Topic, Nil) {
+  process.call(core, 10_000, ReadTopic(name, _))
 }
 
 pub fn listen(core: Core, listener: Subject(Notice)) -> Nil {
@@ -685,8 +814,67 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
 
+    NodeHello(node, conn, out, folders) ->
+      actor.continue(node_hello_in(state, node, conn, out, folders))
+    NodeSaid(node, conn, message) ->
+      actor.continue(node_said_in(state, node, conn, message))
+    NodeGone(node, conn) -> actor.continue(node_gone_in(state, node, conn))
+    StartWork(request, cause, reply) -> {
+      let #(state, result) = begin_work(state, request, cause)
+      reply(result)
+      actor.continue(state)
+    }
+    StopWork(run, reply) ->
+      case dict.get(state.work, run) {
+        Error(Nil) -> {
+          process.send(reply, Error("no task " <> run <> " is going on"))
+          actor.continue(state)
+        }
+        Ok(going) -> {
+          send_node(state, going.node, work.Stop(run))
+          process.send(reply, Ok(Nil))
+          actor.continue(end_work(state, run, Error("使用者停止了"), "failed"))
+        }
+      }
+    WorkTimeout(run) ->
+      case dict.get(state.work, run) {
+        Error(Nil) -> actor.continue(state)
+        Ok(going) -> {
+          send_node(state, going.node, work.Stop(run))
+          actor.continue(end_work(
+            state,
+            run,
+            Error(
+              "超過 " <> work.minutes(state.config.nodes.run_timeout_ms) <> "，停掉了",
+            ),
+            "failed",
+          ))
+        }
+      }
+    WorkOverview(reply) -> {
+      let connected =
+        dict.to_list(state.nodes)
+        |> list.map(fn(pair) {
+          #({ pair.1 }.since, #(pair.0, { pair.1 }.folders))
+        })
+        |> list.sort(fn(a, b) { string.compare(a.1.0, b.1.0) })
+        |> list.map(fn(pair) { pair.1 })
+      process.send(reply, work.overview(state.store, connected))
+      actor.continue(state)
+    }
+    SetTopic(name, node, folder, reply) -> {
+      process.send(reply, set_topic_in(state, name, node, folder))
+      actor.continue(state)
+    }
+    ReadTopic(name, reply) -> {
+      process.send(reply, store.topic(state.store, name))
+      actor.continue(state)
+    }
+
     Shutdown(reply) -> {
-      // Stop the runs that are going on, and kill their programs.
+      // Stop the runs that are going on, and kill their programs. Nodes are
+      // let go: they stop their runs when the connection closes.
+      dict.each(state.nodes, fn(_, link) { process.send(link.out, work.Close) })
       dict.each(state.runs, fn(_, running) { agent.stop(running.pid) })
       dict.each(state.plugins, fn(_, loaded) {
         process.send(loaded.worker, StopWorker)
@@ -1047,7 +1235,10 @@ fn dispatch(
   case dict.get(state.plugins, queued.plugin) {
     Error(Nil) -> state
     Ok(loaded) -> {
-      let verdict = case args_problem(queued.command) {
+      let verdict = case
+        args_problem(queued.command)
+        |> result.try(fn(_) { work_problem(state, queued.command) })
+      {
         Error(e) -> gate.Verdict(1, gate.Deny(e))
         Ok(Nil) ->
           gate.decide(
@@ -1246,7 +1437,8 @@ fn answer_card(
       "not a choice: " <> choice,
     )
     case card.kind {
-      cards.Change | cards.Resend | cards.Memory -> Ok(#(card, None))
+      cards.Change | cards.Resend | cards.Memory | cards.Work ->
+        Ok(#(card, None))
       _ -> {
         use queued <- result.try(
           store.command(state.store, command_of(id))
@@ -1352,7 +1544,7 @@ fn apply_answer(
       }
     }
     // Answered in `answer_card`; they are not about a command.
-    cards.Change | cards.Resend | cards.Memory -> state
+    cards.Change | cards.Resend | cards.Memory | cards.Work -> state
   }
 }
 
@@ -1560,6 +1752,34 @@ fn run_tool(
         Ok(Nil) if t.id == "memory.read" -> ran(memory_read(state, args))
         Ok(Nil) if t.id == "memory.propose" ->
           ran(memory_propose(state, queued, args))
+        Ok(Nil) if t.id == "session.read" -> ran(session_read(state, args))
+        Ok(Nil) if t.id == "session.start" -> {
+          let by = case is_run_call(queued.id) {
+            True -> "assistant"
+            False -> "plugin:" <> queued.plugin
+          }
+          process.send(
+            self,
+            StartWork(work_request(args, by), Some(queued.event), fn(r) {
+              ran(
+                result.map(r, fn(started) {
+                  value.Object([
+                    #("session", value.String(started.0)),
+                    #("run", value.String(started.1)),
+                    #("status", value.String("started")),
+                    #(
+                      "note",
+                      value.String(
+                        "The task runs on the node now. When it ends, the user sees a card; read the result with session.read.",
+                      ),
+                    ),
+                  ])
+                }),
+              )
+            }),
+          )
+          Nil
+        }
         Ok(Nil) if t.id == "gmail.read" -> {
           let settings = state.config.gmail
           process.spawn_unlinked(fn() {
@@ -1891,6 +2111,7 @@ fn call_core_tool(
   let verdict = case
     dict.get(state.plugins, queued.plugin),
     args_problem(queued.command)
+    |> result.try(fn(_) { work_problem(state, queued.command) })
   {
     _, Error(e) -> gate.Verdict(1, gate.Deny(e))
     Ok(loaded), Ok(Nil) ->
@@ -2073,8 +2294,17 @@ fn start_or_wait(
   case run.backend, run.place, run.session {
     primitive.Codex, _, _ ->
       fail_now(state, queued, origin, not_yet("the Codex backend", 8))
+    // The spec's two ways to start a work session are the user's own, and
+    // the session.start tool (the user approves each time).
     _, primitive.OnNode(..), _ ->
-      fail_now(state, queued, origin, not_yet("RunAgent on a node", 6))
+      fail_now(
+        state,
+        queued,
+        origin,
+        Error(
+          "a run on a node is a work session: start it with the session.start tool",
+        ),
+      )
     primitive.ClaudeCode, primitive.Sandbox, Some(name) ->
       case manifest.valid_name(name) {
         False ->
@@ -2942,6 +3172,24 @@ fn recover(state: State) -> State {
         Error(Nil) -> start_shadow(state, p)
       }
     })
+  // Work sessions: a task that was going on when the core stopped is cut
+  // off (its node stopped it when the connection dropped).
+  store.work_runs_with_status(state.store, "running")
+  |> list.each(fn(run) {
+    finish_work_run(state, run, "", Error("核心重新啟動時這個工作還在跑，被打斷了"), "interrupted")
+  })
+  // A session left running with no task going (cut off between writes).
+  store.work_sessions(state.store)
+  |> list.each(fn(s) {
+    case s.status == "running" {
+      True ->
+        store.put_work_session(
+          state.store,
+          store.WorkSession(..s, status: "idle", updated: store.now()),
+        )
+      False -> Nil
+    }
+  })
   // Memory: drafts past their days expire, unused subjects are archived.
   // A draft whose card was answered but not acted on is acted on now; one
   // with no card (its review was cut off) gets one.
@@ -4574,4 +4822,564 @@ fn expire_card(state: State, e: store.MemEntry) -> Nil {
     Ok(c) if c.answer == None -> store.answer_card(state.store, id, "過期")
     _ -> Nil
   }
+}
+
+// ---------------------------------------------------------- work sessions
+
+fn known_node(state: State, node: String) -> Bool {
+  list.any(state.config.nodes.nodes, fn(n) { n.name == node })
+}
+
+fn link_of(state: State, node: String) -> Result(NodeLink, String) {
+  case dict.get(state.nodes, node), known_node(state, node) {
+    Ok(link), _ -> Ok(link)
+    Error(Nil), True -> Error("node " <> node <> " is not connected")
+    Error(Nil), False -> Error("no node named " <> node)
+  }
+}
+
+fn send_node(state: State, node: String, message: work.ToNode) -> Nil {
+  case dict.get(state.nodes, node) {
+    Ok(link) -> process.send(link.out, message)
+    Error(Nil) -> Nil
+  }
+}
+
+fn node_hello_in(
+  state: State,
+  node: String,
+  conn: String,
+  out: Subject(work.ToNode),
+  folders: List(String),
+) -> State {
+  // A new connection of a node that was connected: the old one is closed,
+  // and its tasks were stopped by the node when it dropped.
+  let state = case dict.get(state.nodes, node) {
+    Ok(old) if old.conn != conn -> {
+      // The new one wins, so a node whose old connection went quiet can come
+      // back at once. The user is told: two connections with one token in
+      // turn mean the token is used somewhere else too.
+      process.send(old.out, work.Close)
+      let _ =
+        store.append(
+          state.store,
+          "NodeReplaced",
+          None,
+          Some("sessions"),
+          None,
+          json.object([
+            #("node", json.string(node)),
+            #("since", json.string(old.since)),
+          ]),
+        )
+      notify(
+        state,
+        PluginNote(
+          "sessions",
+          "節點 " <> node <> " 從新的連線連上，舊的連線關掉了。如果這一直發生，可能有別的程式也拿著它的 token。",
+        ),
+      )
+      end_node_runs(state, node, old.conn, "節點重新連線了，這個工作被停掉")
+    }
+    _ -> state
+  }
+  notify(state, PluginNote("sessions", "節點 " <> node <> " 連上了"))
+  State(
+    ..state,
+    nodes: dict.insert(
+      state.nodes,
+      node,
+      NodeLink(conn:, out:, folders:, since: store.now()),
+    ),
+  )
+}
+
+fn node_gone_in(state: State, node: String, conn: String) -> State {
+  case dict.get(state.nodes, node) {
+    Ok(link) if link.conn == conn -> {
+      let state = State(..state, nodes: dict.delete(state.nodes, node))
+      notify(state, PluginNote("sessions", "節點 " <> node <> " 斷線了"))
+      end_node_runs(state, node, conn, "節點斷線了，這個工作被停掉")
+    }
+    _ -> state
+  }
+}
+
+fn end_node_runs(
+  state: State,
+  node: String,
+  conn: String,
+  reason: String,
+) -> State {
+  dict.to_list(state.work)
+  |> list.filter(fn(pair) { { pair.1 }.node == node && { pair.1 }.conn == conn })
+  |> list.fold(state, fn(state, pair) {
+    end_work(state, pair.0, Error(reason), "interrupted")
+  })
+}
+
+/// A node may only speak of its own tasks, on the connection they run on.
+fn node_said_in(
+  state: State,
+  node: String,
+  conn: String,
+  message: work.FromNode,
+) -> State {
+  let mine = fn(run) {
+    case dict.get(state.work, run) {
+      Ok(going) if going.node == node && going.conn == conn -> Ok(going)
+      _ -> Error(Nil)
+    }
+  }
+  case message {
+    work.Hello(..) | work.Beat -> state
+    work.Line(run:, line:) ->
+      case mine(run) {
+        Error(Nil) -> state
+        Ok(going) ->
+          case claude.read_line(line) {
+            // The pieces of a reply: the whole reply comes in a later line.
+            claude.Delta(_) -> state
+            parsed -> {
+              // A task that prints without end does not fill the log.
+              case going.steps < max_work_steps {
+                True -> record_work_step(state, going, line)
+                False -> Nil
+              }
+              let final = case parsed {
+                claude.Done(final) -> Some(final)
+                _ -> going.final
+              }
+              State(
+                ..state,
+                work: dict.insert(
+                  state.work,
+                  run,
+                  WorkGoing(..going, final:, steps: going.steps + 1),
+                ),
+              )
+            }
+          }
+      }
+    work.Ended(run:, code:, error:) ->
+      case mine(run) {
+        Error(Nil) -> state
+        Ok(going) -> {
+          let result = case going.final, error {
+            Some(final), None if !final.is_error -> Ok(final)
+            Some(final), _ if final.session_lost -> {
+              // The backend session is gone on that machine: the next task
+              // starts a new one.
+              case store.work_session(state.store, going.run.session) {
+                Ok(s) ->
+                  store.put_work_session(
+                    state.store,
+                    store.WorkSession(..s, backend_session: ""),
+                  )
+                Error(Nil) -> Nil
+              }
+              Error("找不到要接續的對話；下一個工作會重新開始")
+            }
+            Some(final), None ->
+              Error(case final.errors {
+                [] -> final.text
+                errors -> string.join(errors, "; ")
+              })
+            _, Some(e) -> Error(e)
+            None, None ->
+              Error(
+                "the program ended"
+                <> case code {
+                  Some(c) -> " with status " <> int.to_string(c)
+                  None -> ""
+                }
+                <> " without a result",
+              )
+          }
+          end_work(state, run, result, "failed")
+        }
+      }
+  }
+}
+
+/// The lines of one task kept in the log; the result still counts after.
+const max_work_steps = 5000
+
+fn record_work_step(state: State, going: WorkGoing, line: String) -> Nil {
+  let _ =
+    store.append(
+      state.store,
+      "WorkStep",
+      None,
+      Some("sessions"),
+      Some(going.run.id),
+      json.object([
+        #("run", json.string(going.run.id)),
+        #("step", json.int(going.steps)),
+        #("data", value.to_json(work.step_data(line))),
+      ]),
+    )
+  Nil
+}
+
+/// What a task needs, checked; nothing is changed yet.
+type WorkPlan {
+  WorkPlan(
+    session: store.WorkSession,
+    new_topic: Option(store.Topic),
+    link: NodeLink,
+    run: store.WorkRun,
+    backend_session: String,
+    resume: Bool,
+  )
+}
+
+fn plan_work(state: State, req: WorkRequest) -> Result(WorkPlan, String) {
+  let task = string.trim(req.task)
+  use <- guard(
+    task != "" && string.length(task) <= 20_000,
+    "the task is 1 to 20,000 characters",
+  )
+  use #(session, new_topic) <- result.try(case req.session {
+    Some(id) ->
+      case store.work_session(state.store, id) {
+        Error(Nil) -> Error("no work session " <> id)
+        Ok(s) -> {
+          // The assistant names the machine and the folder, so the card
+          // shows where the task runs; the user may leave them out.
+          let may_omit = req.by != "assistant"
+          case
+            { { may_omit && req.node == "" } || req.node == s.node },
+            {
+              { may_omit && req.folder == "" }
+              || work.folder_ok(req.folder, [s.folder]) == Ok(s.folder)
+            },
+            s.status == "running"
+          {
+            False, _, _ | _, False, _ ->
+              Error(
+                "session " <> id <> " runs on " <> s.node <> " in " <> s.folder,
+              )
+            _, _, True -> Error("session " <> id <> " has a task going on")
+            True, True, False -> Ok(#(s, None))
+          }
+        }
+      }
+    None -> {
+      use link <- result.try(link_of(state, req.node))
+      use folder <- result.try(work.folder_ok(req.folder, link.folders))
+      let name =
+        option.unwrap(req.topic, "")
+        |> string.trim
+        |> fn(n) {
+          case n {
+            "" -> work.base_name(folder)
+            n -> n
+          }
+        }
+      use <- guard(
+        string.length(name) <= 60 && !memory.has_control(name),
+        "a topic name is at most 60 characters, one line",
+      )
+      let now = store.now()
+      let #(topic, new_topic) = case store.topic(state.store, name) {
+        Ok(t) -> #(t, None)
+        Error(Nil) -> {
+          let t =
+            store.Topic(
+              id: store.next_topic_id(state.store),
+              name:,
+              node: req.node,
+              folder:,
+              created: now,
+            )
+          #(t, Some(t))
+        }
+      }
+      Ok(#(
+        store.WorkSession(
+          id: store.next_work_session_id(state.store),
+          topic: topic.id,
+          node: req.node,
+          folder:,
+          backend_session: "",
+          status: "idle",
+          created: now,
+          updated: now,
+        ),
+        new_topic,
+      ))
+    }
+  })
+  use link <- result.try(link_of(state, session.node))
+  let n = list.length(store.work_runs(state.store, session.id)) + 1
+  let #(backend_session, resume) = case session.backend_session {
+    "" -> #(agent.new_session_id(), False)
+    b -> #(b, True)
+  }
+  Ok(WorkPlan(
+    session:,
+    new_topic:,
+    link:,
+    run: store.WorkRun(
+      id: session.id <> "/" <> int.to_string(n),
+      session: session.id,
+      task:,
+      by: req.by,
+      command: "",
+      status: "running",
+      started: store.now(),
+      ended: "",
+      result: "",
+    ),
+    backend_session:,
+    resume:,
+  ))
+}
+
+fn begin_work(
+  state: State,
+  req: WorkRequest,
+  cause: Option(Int),
+) -> #(State, Result(#(String, String), String)) {
+  case plan_work(state, req) {
+    Error(e) -> #(state, Error(e))
+    Ok(plan) -> {
+      // The session and its run are saved together, or neither is.
+      store.transaction(state.store, fn() {
+        option.map(plan.new_topic, store.put_topic(state.store, _))
+        store.put_work_session(
+          state.store,
+          store.WorkSession(
+            ..plan.session,
+            status: "running",
+            updated: store.now(),
+          ),
+        )
+        store.put_work_run(state.store, plan.run)
+      })
+      let _ =
+        store.append(
+          state.store,
+          "WorkStarted",
+          cause,
+          Some("sessions"),
+          Some(plan.run.id),
+          json.object([
+            #("run", json.string(plan.run.id)),
+            #("session", json.string(plan.session.id)),
+            #("node", json.string(plan.session.node)),
+            #("folder", json.string(plan.session.folder)),
+            #("task", json.string(plan.run.task)),
+            #("by", json.string(plan.run.by)),
+            #("resume", json.bool(plan.resume)),
+          ]),
+        )
+      process.send(
+        plan.link.out,
+        work.Start(
+          run: plan.run.id,
+          folder: plan.session.folder,
+          system: work.system,
+          prompt: plan.run.task,
+          session: plan.backend_session,
+          resume: plan.resume,
+        ),
+      )
+      process.send_after(
+        state.self,
+        state.config.nodes.run_timeout_ms,
+        WorkTimeout(plan.run.id),
+      )
+      notify(
+        state,
+        PluginNote(
+          "sessions",
+          "工作階段 "
+            <> plan.run.id
+            <> " 在 "
+            <> plan.session.node
+            <> ":"
+            <> plan.session.folder
+            <> " 開始了",
+        ),
+      )
+      let going =
+        WorkGoing(
+          run: plan.run,
+          node: plan.session.node,
+          conn: plan.link.conn,
+          backend_session: plan.backend_session,
+          final: None,
+          steps: 0,
+        )
+      #(
+        State(..state, work: dict.insert(state.work, plan.run.id, going)),
+        Ok(#(plan.session.id, plan.run.id)),
+      )
+    }
+  }
+}
+
+/// A task ended, whatever the way: it is saved, the session can take the
+/// next task, and the user sees a card.
+fn end_work(
+  state: State,
+  run: String,
+  result: Result(claude.Final, String),
+  error_status: String,
+) -> State {
+  case dict.get(state.work, run) {
+    Error(Nil) -> state
+    Ok(going) -> {
+      let state = State(..state, work: dict.delete(state.work, run))
+      finish_work_run(
+        state,
+        going.run,
+        going.backend_session,
+        result,
+        error_status,
+      )
+      state
+    }
+  }
+}
+
+fn finish_work_run(
+  state: State,
+  run: store.WorkRun,
+  backend_session: String,
+  result: Result(claude.Final, String),
+  error_status: String,
+) -> Nil {
+  let #(status, text) = case result {
+    Ok(final) -> #("done", final.text)
+    Error(e) -> #(error_status, checks.one_line(e))
+  }
+  let run = store.WorkRun(..run, status:, ended: store.now(), result: text)
+  store.put_work_run(state.store, run)
+  let _ =
+    store.append(
+      state.store,
+      "WorkEnded",
+      None,
+      Some("sessions"),
+      Some(run.id),
+      json.object([
+        #("run", json.string(run.id)),
+        #("status", json.string(status)),
+        #("result", json.string(work.cut(text, 20_000))),
+      ]),
+    )
+  case store.work_session(state.store, run.session) {
+    Error(Nil) -> Nil
+    Ok(s) -> {
+      let s =
+        store.WorkSession(
+          ..s,
+          status: "idle",
+          updated: store.now(),
+          backend_session: case result, s.backend_session {
+            Ok(final), _ if final.session != "" -> final.session
+            Ok(_), _ -> backend_session
+            Error(_), b -> b
+          },
+        )
+      store.put_work_session(state.store, s)
+      let topic =
+        store.topic(state.store, s.topic)
+        |> result.unwrap(store.Topic(s.topic, s.topic, s.node, s.folder, ""))
+      let _ =
+        ingest(
+          state,
+          FeedItem(work.feed, work.ended_item(topic, s, run)),
+          None,
+          FromSystem,
+          Broadcast,
+        )
+      show_card(state, work.ended_card(topic, s, run))
+    }
+  }
+}
+
+fn set_topic_in(
+  state: State,
+  name: String,
+  node: String,
+  folder: String,
+) -> Result(String, String) {
+  let name = string.trim(name)
+  use <- guard(
+    name != "" && string.length(name) <= 60 && !memory.has_control(name),
+    "a topic name is 1 to 60 characters, one line",
+  )
+  use <- guard(known_node(state, node), "no node named " <> node)
+  let folders = case dict.get(state.nodes, node) {
+    Ok(link) -> link.folders
+    Error(Nil) -> ["/"]
+  }
+  use folder <- result.try(work.folder_ok(folder, folders))
+  let t = case store.topic(state.store, name) {
+    Ok(t) -> store.Topic(..t, node:, folder:)
+    Error(Nil) ->
+      store.Topic(
+        id: store.next_topic_id(state.store),
+        name:,
+        node:,
+        folder:,
+        created: store.now(),
+      )
+  }
+  store.put_topic(state.store, t)
+  Ok(t.id)
+}
+
+fn session_read(state: State, args: Value) -> Result(Value, String) {
+  let id = case value.field(args, "session") {
+    Ok(value.String(s)) -> string.trim(s)
+    _ -> ""
+  }
+  case store.work_session(state.store, id) {
+    Error(Nil) -> Error("no work session " <> id)
+    Ok(s) -> {
+      let topic =
+        store.topic(state.store, s.topic)
+        |> result.unwrap(store.Topic(s.topic, s.topic, s.node, s.folder, ""))
+      Ok(work.session_value(topic, s, store.work_runs(state.store, s.id)))
+    }
+  }
+}
+
+/// `session.start` is checked before the user is asked: a card for a node
+/// that is not there, or a folder it does not have, would ask for nothing.
+fn work_problem(state: State, command: Command) -> Result(Nil, String) {
+  case command {
+    primitive.UseTool(tool: "session.start", args:) ->
+      plan_work(state, work_request(args, "assistant"))
+      |> result.replace(Nil)
+    _ -> Ok(Nil)
+  }
+}
+
+fn work_request(args: Value, by: String) -> WorkRequest {
+  let text = fn(k) {
+    case value.field(args, k) {
+      Ok(value.String(s)) -> string.trim(s)
+      _ -> ""
+    }
+  }
+  let some = fn(k) {
+    case text(k) {
+      "" -> None
+      v -> Some(v)
+    }
+  }
+  WorkRequest(
+    node: text("node"),
+    folder: text("folder"),
+    task: text("task"),
+    topic: some("topic"),
+    session: some("session"),
+    by:,
+  )
 }

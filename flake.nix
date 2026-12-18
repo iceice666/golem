@@ -12,6 +12,15 @@
       # The sandbox for the assistant's runs. See nix/sandbox.nix.
       nixosModules.sandbox = import ./nix/sandbox.nix;
 
+      # A node: the user's machine, where the assistant runs work sessions.
+      # See nix/node.nix and nix/node-darwin.nix.
+      nixosModules.node = import ./nix/node.nix;
+      darwinModules.node = import ./nix/node-darwin.nix;
+
+      packages = forAll (pkgs: {
+        golem-node = pkgs.callPackage ./nix/node-package.nix { };
+      });
+
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [

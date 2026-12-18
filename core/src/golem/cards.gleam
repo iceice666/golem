@@ -27,6 +27,8 @@ pub type Kind {
   Change
   Resend
   Memory
+  /// A work session's task ended; only to be seen.
+  Work
 }
 
 pub type Card {
@@ -60,6 +62,8 @@ pub const keep = "記下"
 
 pub const drop = "不要"
 
+pub const seen = "知道了"
+
 pub fn kind_name(kind: Kind) -> String {
   case kind {
     Ask -> "ask"
@@ -68,6 +72,7 @@ pub fn kind_name(kind: Kind) -> String {
     Change -> "change"
     Resend -> "resend"
     Memory -> "memory"
+    Work -> "work"
   }
 }
 
@@ -79,6 +84,7 @@ fn kind_from(name: String) -> Result(Kind, Nil) {
     "change" -> Ok(Change)
     "resend" -> Ok(Resend)
     "memory" -> Ok(Memory)
+    "work" -> Ok(Work)
     _ -> Error(Nil)
   }
 }
@@ -278,6 +284,7 @@ pub fn push_line(card: Card) -> String {
     Change -> card.title <> "，等你批准"
     Resend -> card.title
     Memory -> card.title
+    Work -> card.title
   }
 }
 

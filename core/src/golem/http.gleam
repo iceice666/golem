@@ -10,6 +10,9 @@
 //// | `POST /share`  | see below                                            |
 //// | `GET /memory`  | the memory page                                      |
 //// | `POST /memory/<what>` | the user's own change to memory (takes effect) |
+//// | `GET /sessions` | topics, work sessions and nodes                      |
+//// | `POST /sessions/<what>` | the user starts or stops a task, sets a topic  |
+//// | `GET /node`    | a node's WebSocket (`golem/work`); its own token      |
 ////
 //// The page has no script, escapes every text, and sends a CSP that loads
 //// nothing from anywhere. A POST with an `Origin` from another site is
@@ -34,6 +37,7 @@
 import gleam/bit_array
 import gleam/bytes_tree
 import gleam/crypto
+import gleam/erlang/process
 import gleam/http
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -50,24 +54,44 @@ import golem/core
 import golem/memory
 import golem/memory_page
 import golem/primitive
+import golem/work
+import golem/work_page
 import mist
+import simplifile
 
 /// 64 KiB is plenty for a shared link and a line of text.
 const max_body = 65_536
 
-pub fn start(c: core.Core, settings: config.Http) -> Result(Nil, String) {
+pub fn start(
+  c: core.Core,
+  settings: config.Http,
+  nodes: config.Nodes,
+) -> Result(Int, String) {
+  use tokens <- result.try(node_tokens(nodes))
+  let bound = process.new_subject()
   mist.new(fn(req) {
-    let reply = case mist.read_body(req, max_body) {
-      Ok(req) -> handle(c, settings.token, req)
-      Error(_) -> answer(413, "the body is too large or malformed")
+    case req.method, request.path_segments(req) {
+      http.Get, ["node"] -> node_socket(c, tokens, req)
+      _, _ -> {
+        let reply = case mist.read_body(req, max_body) {
+          Ok(req) -> handle(c, settings.token, req)
+          Error(_) -> answer(413, "the body is too large or malformed")
+        }
+        response.map(reply, fn(body) {
+          mist.Bytes(bytes_tree.from_string(body))
+        })
+      }
     }
-    response.map(reply, fn(body) { mist.Bytes(bytes_tree.from_string(body)) })
   })
   |> mist.bind("127.0.0.1")
   |> mist.port(settings.port)
+  |> mist.after_start(fn(port, _, _) { process.send(bound, port) })
   |> mist.start
-  |> result.map(fn(_) { Nil })
   |> result.map_error(string.inspect)
+  |> result.try(fn(_) {
+    process.receive(bound, 5000)
+    |> result.replace_error("the HTTP server did not start")
+  })
 }
 
 /// Handle one request whose body has been read. Kept apart from the server so
@@ -212,8 +236,95 @@ fn page_route(
           }
         }
       }
+    http.Get, ["sessions"] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True -> work_page(c, None, 200)
+      }
+    http.Post, ["sessions", what] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True -> {
+          let f = field(form, _)
+          let some = fn(k) {
+            case string.trim(f(k)) {
+              "" -> None
+              v -> Some(v)
+            }
+          }
+          let done = case what {
+            "start" ->
+              case f("node"), f("folder"), some("topic") {
+                // Only a topic: its machine and folder.
+                "", "", Some(name) ->
+                  case core.topic(c, name) {
+                    Error(Nil) -> Error("沒有叫 " <> name <> " 的主題")
+                    Ok(t) ->
+                      core.start_work(
+                        c,
+                        core.WorkRequest(
+                          node: t.node,
+                          folder: t.folder,
+                          task: f("task"),
+                          topic: Some(t.name),
+                          session: None,
+                          by: "user",
+                        ),
+                      )
+                      |> result.replace(Nil)
+                  }
+                node, folder, topic ->
+                  core.start_work(
+                    c,
+                    core.WorkRequest(
+                      node:,
+                      folder:,
+                      task: f("task"),
+                      topic:,
+                      session: None,
+                      by: "user",
+                    ),
+                  )
+                  |> result.replace(Nil)
+              }
+            "continue" ->
+              core.start_work(
+                c,
+                core.WorkRequest(
+                  node: "",
+                  folder: "",
+                  task: f("task"),
+                  topic: None,
+                  session: some("session"),
+                  by: "user",
+                ),
+              )
+              |> result.replace(Nil)
+            "stop" -> core.stop_work(c, string.trim(f("run")))
+            "topic" ->
+              core.set_topic(c, f("name"), string.trim(f("node")), f("folder"))
+              |> result.replace(Nil)
+            _ -> Error("not found")
+          }
+          case done {
+            Ok(Nil) ->
+              response.new(303)
+              |> response.set_header("location", "/sessions")
+              |> response.set_body("")
+            Error(e) -> work_page(c, Some(e), 409)
+          }
+        }
+      }
     _, _ -> answer(404, "not found")
   }
+}
+
+fn work_page(
+  c: core.Core,
+  error: Option(String),
+  status: Int,
+) -> Response(String) {
+  html(status, work_page.page(core.work_overview(c), error))
 }
 
 fn memory_page(
@@ -365,4 +476,165 @@ fn answer(status: Int, message: String) -> Response(String) {
       ]),
     ),
   )
+}
+
+// ------------------------------------------------------------------ nodes
+
+/// Each node's token, read once at start, kept as its SHA-256.
+pub fn node_tokens(
+  nodes: config.Nodes,
+) -> Result(List(#(String, BitArray)), String) {
+  list.try_map(nodes.nodes, fn(n) {
+    case simplifile.read(n.token_file) {
+      Error(_) -> Error("nodes." <> n.name <> ": cannot read " <> n.token_file)
+      Ok(text) -> {
+        let token = string.trim(text)
+        case string.length(token) >= 32 {
+          True -> Ok(#(n.name, token_hash(token)))
+          False ->
+            Error(
+              "nodes." <> n.name <> ": the token must be 32 characters or more",
+            )
+        }
+      }
+    }
+  })
+}
+
+fn token_hash(token: String) -> BitArray {
+  crypto.hash(crypto.Sha256, bit_array.from_string("golem-node:" <> token))
+}
+
+/// The node a token belongs to. Every token is compared, in constant time.
+pub fn node_of(
+  tokens: List(#(String, BitArray)),
+  given: String,
+) -> Result(String, Nil) {
+  let hash = token_hash(given)
+  list.fold(tokens, Error(Nil), fn(found, pair) {
+    case crypto.secure_compare(hash, pair.1), found {
+      True, Error(Nil) if given != "" -> Ok(pair.0)
+      _, _ -> found
+    }
+  })
+}
+
+type Socket {
+  Socket(
+    node: String,
+    conn: String,
+    out: process.Subject(work.ToNode),
+    hello: Bool,
+    checks: process.Subject(Nil),
+    /// Checks in a row with nothing from the node.
+    quiet: Int,
+  )
+}
+
+/// What the socket's process receives besides frames.
+type SocketIn {
+  ToNode(work.ToNode)
+  Check
+}
+
+/// How often the socket checks that the node still talks, and how many
+/// quiet checks close it.
+const check_ms = 30_000
+
+const quiet_checks = 3
+
+/// A node's connection. The node is the one whose token it gave; nothing it
+/// says about itself changes that.
+fn node_socket(
+  c: core.Core,
+  tokens: List(#(String, BitArray)),
+  req: request.Request(mist.Connection),
+) -> response.Response(mist.ResponseData) {
+  let given = case request.get_header(req, "authorization") {
+    Ok("Bearer " <> t) -> t
+    _ -> ""
+  }
+  case node_of(tokens, given) {
+    Error(Nil) ->
+      response.new(401)
+      |> response.set_body(mist.Bytes(bytes_tree.from_string("unknown node")))
+    Ok(node) -> {
+      let conn = random_id()
+      mist.websocket(
+        request: req,
+        on_init: fn(_) {
+          let out = process.new_subject()
+          let checks = process.new_subject()
+          process.send_after(checks, check_ms, Nil)
+          #(
+            Socket(node:, conn:, out:, hello: False, checks:, quiet: 0),
+            Some(
+              process.new_selector()
+              |> process.select_map(out, ToNode)
+              |> process.select_map(checks, fn(_) { Check }),
+            ),
+          )
+        },
+        on_close: fn(socket: Socket) {
+          core.node_gone(c, socket.node, socket.conn)
+        },
+        handler: fn(
+          socket: Socket,
+          message: mist.WebsocketMessage(SocketIn),
+          connection: mist.WebsocketConnection,
+        ) {
+          case message {
+            mist.Text(text) -> {
+              let socket = Socket(..socket, quiet: 0)
+              case work.decode(text), socket.hello {
+                Ok(work.Hello(folders:, ..)), False -> {
+                  core.node_hello(
+                    c,
+                    socket.node,
+                    socket.conn,
+                    socket.out,
+                    folders,
+                  )
+                  mist.continue(Socket(..socket, hello: True))
+                }
+                Ok(work.Hello(..)), True | Ok(work.Beat), _ ->
+                  mist.continue(socket)
+                Ok(said), True -> {
+                  core.node_said(c, socket.node, socket.conn, said)
+                  mist.continue(socket)
+                }
+                _, _ -> mist.continue(socket)
+              }
+            }
+            mist.Custom(Check) ->
+              case socket.quiet + 1 >= quiet_checks {
+                True -> {
+                  core.node_gone(c, socket.node, socket.conn)
+                  mist.stop()
+                }
+                False -> {
+                  process.send_after(socket.checks, check_ms, Nil)
+                  mist.continue(Socket(..socket, quiet: socket.quiet + 1))
+                }
+              }
+            mist.Custom(ToNode(work.Close)) -> {
+              core.node_gone(c, socket.node, socket.conn)
+              mist.stop()
+            }
+            mist.Custom(ToNode(out)) ->
+              case mist.send_text_frame(connection, work.encode(out)) {
+                Ok(Nil) -> mist.continue(socket)
+                Error(_) -> mist.stop()
+              }
+            mist.Binary(_) -> mist.continue(socket)
+            mist.Closed | mist.Shutdown -> mist.stop()
+          }
+        },
+      )
+    }
+  }
+}
+
+fn random_id() -> String {
+  crypto.strong_random_bytes(12) |> bit_array.base64_url_encode(False)
 }

@@ -465,6 +465,9 @@ fn event_pieces(
     body -> {
       let #(private, untrusted) = case body {
         CommandDone(command:, ..) -> command_labels(store, command)
+        // What a machine's work session wrote can hold anything from that
+        // machine: private, like `session.read`.
+        FeedItem(feed: "sessions", ..) -> #(True, True)
         FeedItem(..) -> #(False, True)
         _ -> #(False, False)
       }

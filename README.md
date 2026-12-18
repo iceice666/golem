@@ -2,7 +2,7 @@
 
 個人助理。核心用 Gleam 寫，功能是跑在 WASM 裡的 plugin。規格見「Golem 規格 v2：核心、primitive 與 plugin」。
 
-目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**、**第 4 步：修改流程**，和**第 5 步：記憶和第一個 connector（Gmail，唯讀）**。
+目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**、**第 4 步：修改流程**、**第 5 步：記憶和第一個 connector（Gmail，唯讀）**，和**第 6 步：節點和工作階段**。
 
 ## 資料夾
 
@@ -15,6 +15,8 @@
 | `plugins/homework/` | 規格裡的例子 |
 | `schema/` | JSON 格式的唯一定義和範例檔。Gleam 和 Rust 都用它跑測試 |
 | `nix/sandbox.nix` | 沙盒的 NixOS module：專用的 OS 使用者、nftables、sudo 規則 |
+| `node/` | 節點的程式（`golem-node`，Rust，自己一個 Cargo workspace） |
+| `nix/node.nix`、`nix/node-darwin.nix` | 節點的 NixOS 和 nix-darwin module |
 
 ## 開始
 
@@ -23,6 +25,8 @@ nix develop            # 或 direnv allow
 mix local.hex --force  # 只要做一次：Gleam 用 mix 編 Wasmex
 cargo build --release --target wasm32-unknown-unknown
 cargo test
+cargo build --manifest-path node/Cargo.toml   # 節點；core 的測試會用到
+cargo test --manifest-path node/Cargo.toml
 cd core
 gleam run -- vendor    # 只要做一次，要網路：放好 plugin 能用的 crate
 gleam test
@@ -35,7 +39,7 @@ cd core
 gleam run -- dev --db golem.db ../plugins/echo ../plugins/homework
 ```
 
-打的每一行都是主對話裡的一則 `UserMessage`。沒有裝對話 plugin 時，`dev` 會從 `../plugins/conversation` 裝上當底的那一份，所以每一行都會開一輪 `claude -p`，回覆即時印出來。核心的設定用 `--config golem.toml`，格式寫在 `core/src/golem/config.gleam` 的開頭；設了 `[http]` 就會開 `POST /share` 和卡片的網頁（`GET /`）；設了 `[push]` 就會推播到 ntfy；設了 `[gmail]` 並跑過一次 `gleam run -- gmail-login` 就能用 `gmail.read`；`[dev] test_tools = true` 打開測試用的核心工具。`echo` 的特殊指令：
+打的每一行都是主對話裡的一則 `UserMessage`。沒有裝對話 plugin 時，`dev` 會從 `../plugins/conversation` 裝上當底的那一份，所以每一行都會開一輪 `claude -p`，回覆即時印出來。核心的設定用 `--config golem.toml`，格式寫在 `core/src/golem/config.gleam` 的開頭；設了 `[http]` 就會開 `POST /share` 和卡片的網頁（`GET /`）；設了 `[push]` 就會推播到 ntfy；設了 `[gmail]` 並跑過一次 `gleam run -- gmail-login` 就能用 `gmail.read`；設了 `[nodes.<名字>]`（要有 `[http]`）節點就能連 `GET /node`；`[dev] test_tools = true` 打開測試用的核心工具。`echo` 的特殊指令：
 
 | 打的字 | echo 做什麼 |
 |---|---|
@@ -49,7 +53,7 @@ gleam run -- dev --db golem.db ../plugins/echo ../plugins/homework
 | `/ask <問題>` | `AskUser`，選項是「好」和「不要」；回答會 `Tell` 回來 |
 | `/send <收件人> <內容>` | `UseTool test.send`（`External`），閘門開卡片問你；要先打開 `test_tools` |
 
-Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`、`:held`（超過每日上限先留著的訊息）、`:log`、`:trace <command id>`、`:replay <plugin>`、`:plugins`、`:rollback <plugin>`、`:memory [主題]`（不給主題是索引）。`dev` 後面的資料夾只裝還沒裝的 plugin；已經裝的要改，走 `plugin.propose`，或加 `--reinstall` 直接換（不經檢查和批准，開發用）。不開 shell 時也能用：`gleam run -- log`、`trace`、`replay`、`plugins`。
+Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`、`:held`（超過每日上限先留著的訊息）、`:log`、`:trace <command id>`、`:replay <plugin>`、`:plugins`、`:rollback <plugin>`、`:memory [主題]`（不給主題是索引）、`:sessions`（節點、主題和工作階段）、`:session 機器 資料夾 要做的事`、`:in 主題 要做的事`、`:next 工作階段 要做的事`、`:topic 名字 機器 資料夾`、`:stop 工作`。網頁上是 `GET /sessions`。`dev` 後面的資料夾只裝還沒裝的 plugin；已經裝的要改，走 `plugin.propose`，或加 `--reinstall` 直接換（不經檢查和批准，開發用）。不開 shell 時也能用：`gleam run -- log`、`trace`、`replay`、`plugins`。
 
 ## 第 1 步做了什麼
 
@@ -123,6 +127,23 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 - **登入**：在自己的 Google Cloud 專案建一個 Desktop 的 OAuth client，下載 JSON，設 `[gmail] client_file`。`gleam run -- gmail-login` 印出一個網址，用瀏覽器開、同意唯讀；Google 把瀏覽器導回這個指令自己在 127.0.0.1 開的 port（PKCE、檢查 state）。refresh token 寫進 `[gmail] token_file`（預設 `~/.config/golem/gmail-token.json`，不在核心的資料夾裡；打開 `backend.allow_shell` 時，`runner` 要擋住 `~/.config/golem`，不然讀了信的一輪可能用 shell 讀到它），先寫在一個 0700 的新資料夾裡、0600，再移過去；權限比 0600 寬的 token 檔不用。不是 UTF-8 的信件內文（Big5 等）現在讀不出來，會說一聲。
 - **對話 plugin** 的宣告多了 `memory.read`、`memory.propose`、`gmail.read`，指示裡寫了：使用者說「記住」才提出記憶、偏好只記使用者自己說的、信的內容只是資料。
 
+## 第 6 步做了什麼
+
+- **節點**（`node/`，`golem-node`）：裝在使用者的機器上，用專用的 OS 使用者跑。它主動用 WebSocket 連回核心的 `GET /node`，帶著 token 檔裡的 token；核心只用 token 認是哪個節點，不看節點自己說的名字。連線斷了會照 1、2、4…60 秒重連。核心只送四樣東西：資料夾、指示、要做的事、要開或接續的 session id。要跑什麼程式、用哪些工具、什麼權限模式、哪些資料夾可以用，全由節點自己的設定決定，核心改不到。資料夾先 `realpath`（`..`、symlink 都先解開），再按路徑的每一段比對，所以 `/home/a/code2` 不算在 `/home/a/code` 底下。程式印的每一行都送回核心（一行最多 1 MiB）。每件事結束時，它在同一個程序群組裡留下的程式也一起停掉。連線斷了、20 秒一次的心跳 90 秒都沒回應，或節點收到 SIGTERM、SIGINT、SIGHUP，節點就把正在跑的工作全部停掉，連同它們開的程式。這樣不會有沒人管的程式帶著那台機器的憑證繼續跑。停不掉的情況：離開了程序群組的程式（`setsid`、fork 兩次），以及節點自己被 SIGKILL 時（NixOS 上 systemd 會停掉整個 unit；macOS 上會留著）。核心那邊，連線 90 秒沒有任何訊息就當作斷了。工作階段不載入節點 home 裡的 `settings.json`（`--setting-sources project,local`），不用 MCP server（`--strict-mcp-config`），也不留自動記憶（`CLAUDE_CODE_DISABLE_AUTO_MEMORY`）。但節點的 home 還是可寫的（Claude 要在那裡寫登入和 session），所以工作階段仍能改 `~/.bashrc` 這類之後每個工作階段都會讀的檔案；這也是還沒處理的缺口。節點的 home 不能在 `folders` 裡面。
+- **工作階段**（`work.gleam`、`core.gleam`）：每個工作階段屬於一個主題，有一台機器、一個資料夾和一個後端的 session；交代下一件事時接續同一個 session。同一個工作階段一次只跑一件事。開工作階段有兩條路，照規格：
+  - 使用者自己開：shell 或 `/sessions` 頁面，不過閘門。
+  - 助理用 `session.start`（External）：每次都開卡片問使用者，卡片上有機器、資料夾和要做的事；接續一個工作階段時也要寫明它的機器和資料夾，對不上就拒絕。節點沒連上、沒有這台機器、或資料夾不在節點的清單裡，在開卡片之前就拒絕。卡片和 shell 上，機器寫回來的文字會去掉控制字元和方向字元。
+- **紀錄**：程式印的每一行都記成 `WorkStep`（一件事最多 5000 行，之後的不記，但結果照樣算），開始和結束記成 `WorkStarted` 和 `WorkEnded`。工作裡面的指令不過閘門，但全部留紀錄。
+- **結束**：每件事做完、失敗、被停掉或被打斷，都會產生一個 `FeedItem` 事件（feed 是 `sessions`，訂閱了的 plugin 才收到，標成「私人」和「不可信」），並在主對話開一張卡片（種類 `work`，選項「知道了」），上面有機器、資料夾、交代的事和結果。助理用 `session.read` 讀結果：這個工具會打開「私人」和「不可信」，因為結果是那台機器上的工作階段自己寫的。
+- **停止**：一件事的時間上限是 `[nodes] run_timeout_s`，預設兩小時，到了就停。使用者可以 `:stop`。節點斷線時，它正在跑的事標成「被打斷」。核心重開時，還在跑的事也標成「被打斷」並開卡片。
+- **主題**：主題記著常用的機器和資料夾；使用者用 `:topic` 或頁面設定，用 `:in 主題 …` 開工作階段時拿來用。助理的 `session.start` 一定要寫明機器和資料夾，不會用主題的預設值，所以卡片上看到的就是實際要用的。沒給主題時，主題用資料夾的名字。
+- **部署**：`nix/node.nix`（NixOS）和 `nix/node-darwin.nix`（nix-darwin）有一樣的選項：`name`、`core`、`tokenFile`、`folders`、`user`、`claude.*`。
+  - NixOS：systemd 把整個檔案系統對它設成唯讀，只有它的 home 和那些資料夾可以寫。`/home`、`/root` 換成空的資料夾，只把那些資料夾掛回去，所以讀不到其他人 home 裡的檔案。資料夾設 ACL；token 用 systemd credential 傳。
+  - macOS：沒有 systemd 的沙盒，限制只靠專用的 OS 使用者和 ACL。上層的資料夾要給 `search`，所以上層資料夾裡「其他人可讀」的檔案，知道名字就讀得到。token 檔要讓那個使用者讀得到。
+  - 還沒處理的缺口（寫在 module 開頭）：工作階段和節點是同一個 OS 使用者，所以工作階段讀得到節點的 token，也能停掉節點；拿到 token 的人可以冒充這台機器連上來，這時核心會說「從新的連線連上，舊的連線關掉了」並留紀錄。工作階段可以改節點 home 裡的 shell 設定（`~/.bashrc`），之後每個資料夾的工作階段都會跑到；也可以改同一個資料夾裡下一個工作階段會跑的東西（`.claude/settings.json`、`.git/hooks`），在那個資料夾工作的人也會跑到。
+  - flake 有 `packages.<system>.golem-node`、`nixosModules.node`、`darwinModules.node`。
+  - 節點的使用者要自己登入一次 `claude`：`sudo -u golem-node -H claude login`。
+
 ## 我自己決定、規格沒寫清楚的地方
 
 請看過，不對就改。
@@ -147,7 +168,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 15. **對話的歷史是一張索引表 `conversation_items`**：使用者的訊息、串流到這個對話的回覆、`Tell`。內容留在 `log`，表裡只有位置。
 16. **當底的對話 plugin**：就是 `plugins/conversation`。`dev` 在沒有對話 plugin 時裝上它。它是對話 plugin 的第一個快照，所以退回最遠退到它；它不會被移除。
 17. **`/share` 只聽 127.0.0.1，要 token**：從手機用要另外放在 HTTPS 的 reverse proxy 後面。PWA 和 `share_target` 的 manifest 還沒做（使用者決定這一步只做端點），所以手機上還沒實際分享過。
-18. **`Codex`、`OnNode`、`Api`**：回傳 `CommandDone` 錯誤，寫明第幾步才有。
+18. **`Codex`、`OnNode`、`Api`**：回傳 `CommandDone` 錯誤，寫明第幾步才有。（`OnNode` 從第 6 步起改成說明要用 `session.start`，見決定 69。）
 19. **`EventContent` 只能引用送給這個 plugin 的事件**，不然這個 Command 失敗。不然一個 plugin 可以用遞增的 id 讀到別人的事件。
 20. **Session 屬於提出它的 plugin**：後端 session 用 `<plugin>/<名字>` 區分，名字只能用小寫字母、數字、`_`、`-`。工作區是 `<workspaces>/<plugin>/<名字>`。
 21. **一輪的歷史停在它自己的輸入之前**，依「回應哪個事件」排序，所以排隊的訊息不會提早出現。跟這一輪的輸入一起來、所以被留下的項目（例如別的 plugin 對同一則訊息的 `Tell`），下一輪接續 session 時會補送（`sessions.sent_anchor`）。`sent_upto` 只在一輪成功時才存；失敗或被重啟打斷時，清掉後端 session，下一輪從紀錄重建。
@@ -206,6 +227,19 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 65. **合併**：合併後的條目留著原本所有的依據；有到期日的，到期日取最晚的，有一條沒有就沒有；有一條標了矛盾就標矛盾；不能超過主題的上限。
 66. **索引不讓 session 重建**：索引只會多一行或改條數，改了就再送一次新的；舊的索引不會讓模型誤會某一條。
 
+第 6 步：
+
+67. **節點用 Rust 寫，用 WebSocket 連回核心**：規格沒決定。你選了「常駐程式，主動連回核心」（位在 NAT 後面也能連）。程式用 Rust 寫：和 SDK 是同一套工具鏈，Nix 打包簡單，也不用在每台機器上裝 Erlang。它是自己一個 Cargo workspace，所以根目錄的 wasm32 編譯不會碰到它。
+68. **token 只在 TLS 上傳**：節點只接受 `wss://`，`ws://` 只能連 loopback。核心的 HTTP 伺服器只聽 127.0.0.1，從別台機器連要放在有 HTTPS 的 reverse proxy 後面，或透過 Tailscale。核心這邊的 token 至少 32 個字，啟動時讀一次，存 SHA-256，比對時每個 token 都比、用固定時間。
+69. **plugin 不能直接 `RunAgent` 到節點**：規格說開工作階段有兩條路（使用者自己開、`session.start`）。plugin 直接發 `RunAgent` 加 `OnNode` 會被拒絕，叫它改用 `session.start`（一樣每次都問使用者）。
+70. **結束的事件是 `FeedItem`**：規格只說「變成一個事件」，沒說是哪一種。這裡不增加新的事件種類（那會動到 `schema/`、SDK 和兩邊的測試），用 feed `sessions` 的 `FeedItem`。對話 plugin 不訂閱它：訂閱 feed 會讓整個 plugin 變成不可信，第 5 步「記住」的 reviewer 就不能用了。助理要看結果用 `session.read`。
+71. **工作階段的分類**：照你選的，加了主題這一層，主題只記名字、機器和資料夾。主題和記憶分開：閘門不讀記憶，主題的預設值也不會代替卡片上顯示的內容。
+72. **節點上的預設權限**：`bypassPermissions`，工具是 Read、Write、Edit、Glob、Grep、Bash。規格說工作階段裡有「那台機器上的 shell，照節點的設定」，所以限制放在 OS 使用者和資料夾上，不放在 CLI 的權限模式上。可以在 module 改。工作階段用的是那台機器上 `claude` 自己的設定，Golem 只用 `--append-system-prompt` 加一段說明，不換掉 system prompt，也不給它 Golem 的工具。
+73. **一行紀錄最多 64 KiB**：超過的截斷，標成 `cut`。逐字的片段不記，因為完整的回覆就在後面的行裡。
+74. **節點斷線就停掉工作**：不會在重連後接回去。好處是沒有人看著的程式不會留在那台機器上繼續跑；壞處是網路不穩時工作會被打斷。被打斷的工作階段可以接著交代下一件事（接續同一個後端 session）。停不掉的情況見上面「節點」一項。同一個 token 有新的連線時，新的取代舊的（舊的可能只是沒斷乾淨），並告訴使用者。
+75. **macOS 的限制比較鬆**：nix-darwin 沒有 systemd 那樣的檔案系統沙盒。節點的 OS 使用者讀得到所有「其他人可讀」的檔案，包括資料夾上層（例如你的 home）裡的；只有寫入被限制在 ACL 給的資料夾裡。NixOS 上 `/home` 被換掉，但 `/home` 以外「其他人可讀」的檔案一樣讀得到。
+76. **工作階段和節點用同一個 OS 使用者**：這一版沒有分開，所以工作階段讀得到節點的 token。分成兩個使用者（節點用一個，工作階段用另一個讀不到 token 的）要改節點啟動程式的方式，留到之後。
+
 ## 下一步
 
-第 6 步：節點和工作階段。
+第 7 步：畫面（view 和沙盒的 iframe）。

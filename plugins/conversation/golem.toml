@@ -9,7 +9,8 @@ topics = []
 # 寫好 plugin 後提出修改；要使用者批准才會換上。
 # 讀記憶、提出記憶的條目（說「記住」時由 reviewer 檢查，否則問使用者）、
 # 讀 Gmail（唯讀）。
-tools = ["plugin.propose", "memory.read", "memory.propose", "gmail.read"]
+# 在使用者的機器上開工作階段（每次都問使用者），讀工作階段的結果。
+tools = ["plugin.propose", "memory.read", "memory.propose", "gmail.read", "session.start", "session.read"]
 agent = true
 ask = false
 infer = false

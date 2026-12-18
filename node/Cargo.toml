@@ -1,0 +1,18 @@
+[package]
+name = "golem-node"
+version = "0.1.0"
+edition = "2021"
+description = "Golem's node: runs sessions on the user's machine for the core"
+license = "MIT"
+
+# Its own workspace: the plugins' workspace builds for wasm32 only.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+toml = "0.8"
+tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+url = "2"

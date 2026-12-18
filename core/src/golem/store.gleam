@@ -173,6 +173,34 @@ CREATE TABLE IF NOT EXISTS memory_entries (
   by TEXT NOT NULL,
   at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS work_topics (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  node TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS work_sessions (
+  id TEXT PRIMARY KEY,
+  topic TEXT NOT NULL,
+  node TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  backend_session TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created TEXT NOT NULL,
+  updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS work_runs (
+  id TEXT PRIMARY KEY,
+  session TEXT NOT NULL,
+  task TEXT NOT NULL,
+  by TEXT NOT NULL,
+  command TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started TEXT NOT NULL,
+  ended TEXT NOT NULL,
+  result TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_memory (
   session TEXT NOT NULL,
   ref TEXT NOT NULL,
@@ -1653,4 +1681,269 @@ pub fn memory_version(store: Store) -> Int {
     [n] -> n
     _ -> 0
   }
+}
+
+// ------------------------------------------------- topics and work sessions
+
+/// A topic groups work sessions. It holds the machine and folder its
+/// sessions usually use; only the user makes and changes one.
+pub type Topic {
+  Topic(id: String, name: String, node: String, folder: String, created: String)
+}
+
+/// A work session: the assistant's work on a node, in one folder, with one
+/// backend session that each new task resumes. `status` is idle, running or
+/// failed.
+pub type WorkSession {
+  WorkSession(
+    id: String,
+    topic: String,
+    node: String,
+    folder: String,
+    backend_session: String,
+    status: String,
+    created: String,
+    updated: String,
+  )
+}
+
+/// One task given to a work session. `status` is running, done, failed or
+/// interrupted; `result` is the backend's last text, or the error.
+pub type WorkRun {
+  WorkRun(
+    id: String,
+    session: String,
+    task: String,
+    by: String,
+    command: String,
+    status: String,
+    started: String,
+    ended: String,
+    result: String,
+  )
+}
+
+fn topic_decoder() -> decode.Decoder(Topic) {
+  use id <- decode.field(0, decode.string)
+  use name <- decode.field(1, decode.string)
+  use node <- decode.field(2, decode.string)
+  use folder <- decode.field(3, decode.string)
+  use created <- decode.field(4, decode.string)
+  decode.success(Topic(id:, name:, node:, folder:, created:))
+}
+
+pub fn topics(store: Store) -> List(Topic) {
+  query(
+    store,
+    "SELECT id, name, node, folder, created FROM work_topics ORDER BY created, id",
+    [],
+    topic_decoder(),
+  )
+}
+
+pub fn topic(store: Store, id_or_name: String) -> Result(Topic, Nil) {
+  query(
+    store,
+    "SELECT id, name, node, folder, created FROM work_topics"
+      <> " WHERE id = ? OR name = ? ORDER BY id = ? DESC",
+    [
+      sqlight.text(id_or_name),
+      sqlight.text(id_or_name),
+      sqlight.text(id_or_name),
+    ],
+    topic_decoder(),
+  )
+  |> list.first
+}
+
+pub fn put_topic(store: Store, t: Topic) -> Nil {
+  exec(
+    store,
+    "INSERT INTO work_topics (id, name, node, folder, created) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, node = excluded.node,
+       folder = excluded.folder",
+    [
+      sqlight.text(t.id),
+      sqlight.text(t.name),
+      sqlight.text(t.node),
+      sqlight.text(t.folder),
+      sqlight.text(t.created),
+    ],
+  )
+}
+
+/// A new id: `<prefix><n>`, the first not taken in `table`.
+fn next_id(store: Store, table: String, prefix: String) -> String {
+  let count =
+    query(store, "SELECT COUNT(*) FROM " <> table, [], {
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+    |> list.first
+    |> result.unwrap(0)
+  free_work_id(store, table, prefix, count + 1)
+}
+
+fn free_work_id(store: Store, table: String, prefix: String, n: Int) -> String {
+  let id = prefix <> int.to_string(n)
+  case
+    query(
+      store,
+      "SELECT id FROM " <> table <> " WHERE id = ?",
+      [sqlight.text(id)],
+      {
+        use i <- decode.field(0, decode.string)
+        decode.success(i)
+      },
+    )
+  {
+    [] -> id
+    _ -> free_work_id(store, table, prefix, n + 1)
+  }
+}
+
+pub fn next_topic_id(store: Store) -> String {
+  next_id(store, "work_topics", "t")
+}
+
+pub fn next_work_session_id(store: Store) -> String {
+  next_id(store, "work_sessions", "s")
+}
+
+const work_session_columns =
+  "id, topic, node, folder, backend_session, status, created, updated"
+
+fn work_session_decoder() -> decode.Decoder(WorkSession) {
+  use id <- decode.field(0, decode.string)
+  use topic <- decode.field(1, decode.string)
+  use node <- decode.field(2, decode.string)
+  use folder <- decode.field(3, decode.string)
+  use backend_session <- decode.field(4, decode.string)
+  use status <- decode.field(5, decode.string)
+  use created <- decode.field(6, decode.string)
+  use updated <- decode.field(7, decode.string)
+  decode.success(WorkSession(
+    id:,
+    topic:,
+    node:,
+    folder:,
+    backend_session:,
+    status:,
+    created:,
+    updated:,
+  ))
+}
+
+pub fn work_sessions(store: Store) -> List(WorkSession) {
+  query(
+    store,
+    "SELECT "
+      <> work_session_columns
+      <> " FROM work_sessions ORDER BY created, id",
+    [],
+    work_session_decoder(),
+  )
+}
+
+pub fn work_session(store: Store, id: String) -> Result(WorkSession, Nil) {
+  query(
+    store,
+    "SELECT " <> work_session_columns <> " FROM work_sessions WHERE id = ?",
+    [sqlight.text(id)],
+    work_session_decoder(),
+  )
+  |> list.first
+}
+
+pub fn put_work_session(store: Store, w: WorkSession) -> Nil {
+  exec(store, "INSERT INTO work_sessions (" <> work_session_columns <> ")
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET backend_session = excluded.backend_session,
+       status = excluded.status, updated = excluded.updated", [
+    sqlight.text(w.id),
+    sqlight.text(w.topic),
+    sqlight.text(w.node),
+    sqlight.text(w.folder),
+    sqlight.text(w.backend_session),
+    sqlight.text(w.status),
+    sqlight.text(w.created),
+    sqlight.text(w.updated),
+  ])
+}
+
+const work_run_columns =
+  "id, session, task, by, command, status, started, ended, result"
+
+fn work_run_decoder() -> decode.Decoder(WorkRun) {
+  use id <- decode.field(0, decode.string)
+  use session <- decode.field(1, decode.string)
+  use task <- decode.field(2, decode.string)
+  use by <- decode.field(3, decode.string)
+  use command <- decode.field(4, decode.string)
+  use status <- decode.field(5, decode.string)
+  use started <- decode.field(6, decode.string)
+  use ended <- decode.field(7, decode.string)
+  use result <- decode.field(8, decode.string)
+  decode.success(WorkRun(
+    id:,
+    session:,
+    task:,
+    by:,
+    command:,
+    status:,
+    started:,
+    ended:,
+    result:,
+  ))
+}
+
+/// The runs of a session, oldest first.
+pub fn work_runs(store: Store, session: String) -> List(WorkRun) {
+  query(
+    store,
+    "SELECT "
+      <> work_run_columns
+      <> " FROM work_runs WHERE session = ?"
+      <> " ORDER BY CAST(substr(id, instr(id, '/') + 1) AS INTEGER)",
+    [sqlight.text(session)],
+    work_run_decoder(),
+  )
+}
+
+pub fn work_runs_with_status(store: Store, status: String) -> List(WorkRun) {
+  query(
+    store,
+    "SELECT "
+      <> work_run_columns
+      <> " FROM work_runs WHERE status = ? ORDER BY started, id",
+    [sqlight.text(status)],
+    work_run_decoder(),
+  )
+}
+
+pub fn work_run(store: Store, id: String) -> Result(WorkRun, Nil) {
+  query(
+    store,
+    "SELECT " <> work_run_columns <> " FROM work_runs WHERE id = ?",
+    [sqlight.text(id)],
+    work_run_decoder(),
+  )
+  |> list.first
+}
+
+pub fn put_work_run(store: Store, r: WorkRun) -> Nil {
+  exec(store, "INSERT INTO work_runs (" <> work_run_columns <> ")
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET status = excluded.status,
+       ended = excluded.ended, result = excluded.result", [
+    sqlight.text(r.id),
+    sqlight.text(r.session),
+    sqlight.text(r.task),
+    sqlight.text(r.by),
+    sqlight.text(r.command),
+    sqlight.text(r.status),
+    sqlight.text(r.started),
+    sqlight.text(r.ended),
+    sqlight.text(r.result),
+  ])
 }

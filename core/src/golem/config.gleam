@@ -49,9 +49,15 @@
 ////     token_file = "/home/me/golem-gmail.json"  # by gmail-login, 0600;
 ////                                  # default: $HOME/.config/golem/gmail-token.json
 ////
+////     [nodes]                      # the user's machines (see nix/node.nix)
+////     run_timeout_s = 7200         # one task of a work session
+////     [nodes.framework]            # one table per node, by its name
+////     token_file = "/run/secrets/golem-node-framework"  # the node's token
+////
 ////     [dev]
 ////     test_tools = false           # turn on test.read/test.write/test.send
 
+import gleam/bool
 import gleam/dict
 import gleam/int
 import gleam/list
@@ -72,6 +78,7 @@ pub type Config {
     repo: String,
     build: Build,
     gmail: Gmail,
+    nodes: Nodes,
   )
 }
 
@@ -96,6 +103,20 @@ pub fn default_gmail() -> Gmail {
     auth_url: "https://accounts.google.com/o/oauth2/v2/auth",
     timeout_ms: 20_000,
   )
+}
+
+/// The nodes the core accepts: each connects to `GET /node` on the HTTP
+/// server with the token in its file. Needs `[http]`.
+pub type Nodes {
+  Nodes(nodes: List(Node), run_timeout_ms: Int)
+}
+
+pub type Node {
+  Node(name: String, token_file: String)
+}
+
+pub fn default_nodes() -> Nodes {
+  Nodes(nodes: [], run_timeout_ms: 7_200_000)
 }
 
 pub type Build {
@@ -156,6 +177,7 @@ pub fn default() -> Config {
     repo: "golem-plugins.git",
     build: default_build(),
     gmail: default_gmail(),
+    nodes: default_nodes(),
   )
 }
 
@@ -173,6 +195,15 @@ fn default_build() -> Build {
     },
     timeout_ms: 300_000,
   )
+}
+
+pub fn valid_node_name(name: String) -> Bool {
+  name != ""
+  && string.length(name) <= 40
+  && string.to_graphemes(name)
+  |> list.all(fn(c) {
+    string.contains("abcdefghijklmnopqrstuvwxyz0123456789-", c)
+  })
 }
 
 @external(erlang, "golem_config_ffi", "home")
@@ -285,7 +316,35 @@ pub fn parse(text: String) -> Result(Config, String) {
   let g = default_gmail()
   use client_file <- result.try(string(["gmail", "client_file"], g.client_file))
   use token_file <- result.try(string(["gmail", "token_file"], g.token_file))
+  use node_s <- result.try(integer(["nodes", "run_timeout_s"], 7200))
+  use <- bool.guard(
+    node_s < 1 || node_s > 4_000_000,
+    Error("nodes.run_timeout_s: 1 to 4,000,000 seconds"),
+  )
+  use nodes <- result.try(case tom.get_table(doc, ["nodes"]) {
+    Error(tom.NotFound(_)) -> Ok([])
+    Error(e) -> Error(bad(["nodes"], e))
+    Ok(table) ->
+      dict.to_list(table)
+      |> list.filter(fn(pair) { pair.0 != "run_timeout_s" })
+      |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+      |> list.try_map(fn(pair) {
+        let name = pair.0
+        use file <- result.try(string(["nodes", name, "token_file"], ""))
+        case valid_node_name(name), file {
+          False, _ ->
+            Error(
+              "nodes."
+              <> name
+              <> ": a node name is lowercase letters, digits and -",
+            )
+          _, "" -> Error("nodes." <> name <> ".token_file is required")
+          True, file -> Ok(Node(name:, token_file: file))
+        }
+      })
+  })
   Ok(Config(
+    nodes: Nodes(nodes:, run_timeout_ms: node_s * 1000),
     gmail: Gmail(..g, client_file:, token_file:),
     repo:,
     build: Build(

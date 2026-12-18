@@ -7,7 +7,8 @@
 #   sessions/ID   one file per backend session it started
 #
 # The prompt can steer it: SLEEP waits 2 seconds, FAIL reports an error,
-# BADSCHEMA returns structured output that does not match the schema.
+# BADSCHEMA returns structured output that does not match the schema,
+# LEFTOVER leaves a program running behind it.
 #
 # In a RunAgent it reaches the tool server from --mcp-config:
 #   TOOLS                      writes the tools/list answer to tools-N.txt
@@ -54,6 +55,12 @@ rpc() {
 }
 
 if grep -q SLEEP "$dir/prompt-$n.txt"; then sleep 2; fi
+# LEFTOVER leaves a program running in its process group, and writes its
+# pid to leftover-N.txt.
+if grep -q LEFTOVER "$dir/prompt-$n.txt"; then
+  sleep 300 </dev/null >/dev/null 2>&1 &
+  echo $! > "$dir/leftover-$n.txt"
+fi
 
 result() {
   # $1 session, $2 is_error, $3 result text, $4 extra fields
