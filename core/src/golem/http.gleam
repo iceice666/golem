@@ -144,6 +144,22 @@ fn page_route(
           |> response.set_body("")
         }
       }
+    http.Post, ["rollback"] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True ->
+          // The version the page showed: a second click does not roll back
+          // twice.
+          case
+            core.roll_back(c, field(form, "plugin"), field(form, "version"))
+          {
+            Ok(_) ->
+              response.new(303)
+              |> response.set_header("location", "/")
+              |> response.set_body("")
+            Error(e) -> cards_page(c, Some(e), 409)
+          }
+      }
     _, _ -> answer(404, "not found")
   }
 }
@@ -157,7 +173,16 @@ fn cards_page(
 ) -> Response(String) {
   // Looking at the page does not clear the held messages: a reload or a
   // prefetch would lose them. The user clears them with POST /seen.
-  html(status, cards.page(core.open_cards(c), core.held(c), error))
+  html(
+    status,
+    cards.page(
+      core.open_cards(c),
+      core.held(c),
+      core.live(c),
+      core.versions(c),
+      error,
+    ),
+  )
 }
 
 fn html(status: Int, body: String) -> Response(String) {

@@ -177,3 +177,14 @@ pub fn migrate(
   use state <- result.try(field(text, "state", value.decoder()))
   state_text(state)
 }
+
+/// Whether `module` reads `state` as its own state. A module without
+/// `golem_reads` (built before it existed) is asked nothing: `Error`.
+pub fn reads(module: wasm.ModuleHash, state: String) -> Result(Nil, String) {
+  use <- guard(
+    !wasm.has_export(module, "golem_reads"),
+    "the plugin has no reads export",
+  )
+  call(module, "golem_reads", "{\"state\":" <> state <> "}")
+  |> result.replace(Nil)
+}

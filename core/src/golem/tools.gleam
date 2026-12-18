@@ -43,7 +43,16 @@ pub const all = [
   CoreTool("web.search", ReadOnly, False, True, 3, "", [], []),
   CoreTool("web.open", ReadOnly, False, True, 3, "", [], ["url"]),
   CoreTool("session.start", External, False, False, 6, "", [], []),
-  CoreTool("plugin.propose", Reversible, False, False, 4, "", [], []),
+  CoreTool(
+    "plugin.propose",
+    Reversible,
+    False,
+    False,
+    4,
+    "Propose a new or changed plugin to the user. Write the plugin in plugins/<name>/ of your folder first (see PLUGINS.md): golem.toml, src/lib.rs and tests/*.json. Golem commits that folder, builds it, runs the checks, and asks the user to approve. The result comes back in a new turn.",
+    [#("plugin", "string", True), #("message", "string", True)],
+    [],
+  ),
   // Stand-ins for tests, one of each effect. They do nothing outside the core.
   CoreTool(
     "test.read",
@@ -83,11 +92,16 @@ pub fn find(id: String) -> Result(CoreTool, Nil) {
 
 /// A tool that can run now: its step is done, or it is a test tool and the
 /// config turns test tools on.
+/// The tools of the steps up to this one are ready. `plugin.propose` runs in
+/// the core (`core.gleam`), not in `run`.
+pub const done_step = 4
+
 pub fn ready(id: String, testing: Bool) -> Result(CoreTool, Nil) {
   use tool <- result.try(find(id))
   case tool.step, testing {
     0, True -> Ok(tool)
     0, False -> Error(Nil)
+    step, _ if step <= done_step -> Ok(tool)
     _, _ -> Error(Nil)
   }
 }

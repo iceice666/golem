@@ -13,6 +13,11 @@
 #   TOOLS                      writes the tools/list answer to tools-N.txt
 #   CALL <name> k=v k=v ...    calls a tool (values have no spaces); the
 #                              answer goes to call-N-K.txt
+#   COPY <from> <to>           before the calls, copies a folder into the
+#                              run's folder (`to` is relative to it)
+#
+# As the independent check of a plugin change (an Infer whose prompt has
+# "What the user typed"), it approves, unless the user typed DOUBT.
 
 set -eu
 dir="${FAKE_DIR:?FAKE_DIR is not set}"
@@ -56,6 +61,12 @@ result() {
 if [ "$json_mode" = yes ]; then
   if grep -q BADSCHEMA "$dir/prompt-$n.txt"; then
     result "" false '{\"wrong\":1}' ',"structured_output":{"wrong":1}'
+  elif grep -q "What the user typed" "$dir/prompt-$n.txt"; then
+    if grep -q DOUBT "$dir/prompt-$n.txt"; then
+      result "" false '{}' ',"structured_output":{"does_what_was_asked":true,"does_only_that":false,"concerns":["它多做了一件事"]}'
+    else
+      result "" false '{}' ',"structured_output":{"does_what_was_asked":true,"does_only_that":true,"concerns":[]}'
+    fi
   elif [ "$schema" = yes ]; then
     result "" false '{\"answer\":\"fake\"}' ',"structured_output":{"answer":"fake"}'
   else
@@ -73,6 +84,12 @@ if [ -n "$resume" ]; then
   session="$resume"
 fi
 touch "$dir/sessions/$session"
+
+grep -o 'COPY [^ <]* [^ <]*' "$dir/prompt-$n.txt" | head -1 | while read -r _ from to; do
+  mkdir -p "$(dirname "$to")"
+  rm -rf "$to"
+  cp -R "$from" "$to"
+done
 
 if [ -n "$mcp" ]; then
   if grep -q TOOLS "$dir/prompt-$n.txt"; then

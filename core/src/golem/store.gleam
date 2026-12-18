@@ -126,6 +126,27 @@ CREATE TABLE IF NOT EXISTS proactive (
   day TEXT PRIMARY KEY,
   n INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS proposals (
+  id INTEGER PRIMARY KEY,
+  plugin TEXT NOT NULL,
+  command TEXT NOT NULL,
+  conversation TEXT NOT NULL,
+  base_module TEXT NOT NULL,
+  status TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  module TEXT NOT NULL,
+  manifest TEXT NOT NULL,
+  message TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trials (
+  plugin TEXT PRIMARY KEY,
+  seen INTEGER NOT NULL,
+  failed INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS start_snapshots (
+  id INTEGER PRIMARY KEY
+);
 "
 
 pub fn open(path: String) -> Result(Store, String) {
@@ -1006,4 +1027,282 @@ pub fn count(store: Store, table: String) -> Int {
 
 pub fn int_text(n: Int) -> String {
   int.to_string(n)
+}
+
+// -------------------------------------------------------------- proposals
+
+pub type Proposal {
+  Proposal(
+    id: Int,
+    plugin: String,
+    /// The `plugin.propose` call.
+    command: String,
+    conversation: String,
+    /// The loaded version (`store.version`) when it was proposed; "" for a
+    /// new plugin.
+    base_module: String,
+    /// checking, failed, concern, waiting, approved, refused, stale
+    status: String,
+    sha: String,
+    module: String,
+    manifest: String,
+    /// The user's message that the change is based on, as an event id.
+    message: Int,
+  )
+}
+
+pub fn add_proposal(
+  store: Store,
+  plugin: String,
+  command: String,
+  conversation: String,
+  base_module: String,
+  message: Int,
+) -> Int {
+  let assert [id] =
+    query(
+      store,
+      "INSERT INTO proposals (plugin, command, conversation, base_module, status, sha, module, manifest, message, at)
+       VALUES (?, ?, ?, ?, 'checking', '', '', '', ?, ?) RETURNING id",
+      [
+        sqlight.text(plugin),
+        sqlight.text(command),
+        sqlight.text(conversation),
+        sqlight.text(base_module),
+        sqlight.text(int_text(message)),
+        sqlight.text(now()),
+      ],
+      {
+        use id <- decode.field(0, decode.int)
+        decode.success(id)
+      },
+    )
+  id
+}
+
+pub fn set_proposal(
+  store: Store,
+  id: Int,
+  status: String,
+  sha: String,
+  module: String,
+  manifest: String,
+) -> Nil {
+  exec(
+    store,
+    "UPDATE proposals SET status = ?, sha = ?, module = ?, manifest = ? WHERE id = ?",
+    [
+      sqlight.text(status),
+      sqlight.text(sha),
+      sqlight.text(module),
+      sqlight.text(manifest),
+      sqlight.int(id),
+    ],
+  )
+}
+
+pub fn set_proposal_status(store: Store, id: Int, status: String) -> Nil {
+  exec(store, "UPDATE proposals SET status = ? WHERE id = ?", [
+    sqlight.text(status),
+    sqlight.int(id),
+  ])
+}
+
+const proposal_columns =
+  "id, plugin, command, conversation, base_module, status, sha, module, manifest, message"
+
+fn proposal_decoder() {
+  use id <- decode.field(0, decode.int)
+  use plugin <- decode.field(1, decode.string)
+  use command <- decode.field(2, decode.string)
+  use conversation <- decode.field(3, decode.string)
+  use base_module <- decode.field(4, decode.string)
+  use status <- decode.field(5, decode.string)
+  use sha <- decode.field(6, decode.string)
+  use module <- decode.field(7, decode.string)
+  use manifest <- decode.field(8, decode.string)
+  use message <- decode.field(9, decode.string)
+  decode.success(Proposal(
+    id:,
+    plugin:,
+    command:,
+    conversation:,
+    base_module:,
+    status:,
+    sha:,
+    module:,
+    manifest:,
+    message: int.parse(message) |> result.unwrap(0),
+  ))
+}
+
+pub fn proposal(store: Store, id: Int) -> Result(Proposal, Nil) {
+  query(
+    store,
+    "SELECT " <> proposal_columns <> " FROM proposals WHERE id = ?",
+    [sqlight.int(id)],
+    proposal_decoder(),
+  )
+  |> list.first
+}
+
+pub fn proposals_with_status(store: Store, status: String) -> List(Proposal) {
+  query(
+    store,
+    "SELECT "
+      <> proposal_columns
+      <> " FROM proposals WHERE status = ? ORDER BY id",
+    [sqlight.text(status)],
+    proposal_decoder(),
+  )
+}
+
+/// Whether a proposal for this plugin, from this conversation, went back to
+/// the assistant with a concern.
+pub fn had_concern(store: Store, plugin: String, conversation: String) -> Bool {
+  let n =
+    query(
+      store,
+      "SELECT COUNT(*) FROM proposals WHERE plugin = ? AND conversation = ? AND status = 'concern'",
+      [sqlight.text(plugin), sqlight.text(conversation)],
+      {
+        use n <- decode.field(0, decode.int)
+        decode.success(n)
+      },
+    )
+  n != [0]
+}
+
+// ------------------------------------------------------- trial and rollback
+
+/// A plugin version in its trial: of its first events, how many it saw and
+/// how many failed.
+pub fn trial(store: Store, plugin: String) -> Result(#(Int, Int), Nil) {
+  query(
+    store,
+    "SELECT seen, failed FROM trials WHERE plugin = ?",
+    [sqlight.text(plugin)],
+    {
+      use seen <- decode.field(0, decode.int)
+      use failed <- decode.field(1, decode.int)
+      decode.success(#(seen, failed))
+    },
+  )
+  |> list.first
+}
+
+pub fn put_trial(store: Store, plugin: String, seen: Int, failed: Int) -> Nil {
+  exec(
+    store,
+    "INSERT INTO trials (plugin, seen, failed) VALUES (?, ?, ?)
+     ON CONFLICT(plugin) DO UPDATE SET seen = excluded.seen, failed = excluded.failed",
+    [sqlight.text(plugin), sqlight.int(seen), sqlight.int(failed)],
+  )
+}
+
+pub fn end_trial(store: Store, plugin: String) -> Nil {
+  exec(store, "DELETE FROM trials WHERE plugin = ?", [sqlight.text(plugin)])
+}
+
+/// The version to roll back to: the latest snapshot taken when a version
+/// was replaced, that no rollback used yet. Snapshots of where a version
+/// starts (for replay) are not targets. Each rollback uses one, so
+/// rolling back again goes one further back, never forward.
+pub fn rollback_target(
+  store: Store,
+  name: String,
+) -> Result(#(Int, Plugin), Nil) {
+  query(
+    store,
+    "SELECT id, plugin, manifest, module, source, state, last_event, updates
+     FROM snapshots WHERE plugin = ?
+       AND id NOT IN (SELECT id FROM start_snapshots)
+     ORDER BY id DESC LIMIT 1",
+    [sqlight.text(name)],
+    {
+      use id <- decode.field(0, decode.int)
+      use name <- decode.field(1, decode.string)
+      use manifest <- decode.field(2, decode.string)
+      use module <- decode.field(3, decode.string)
+      use source <- decode.field(4, decode.string)
+      use state <- decode.field(5, decode.string)
+      use last_event <- decode.field(6, decode.int)
+      use updates <- decode.field(7, decode.int)
+      decode.success(#(
+        id,
+        Plugin(
+          name:,
+          manifest:,
+          module:,
+          source:,
+          state:,
+          last_event:,
+          updates:,
+        ),
+      ))
+    },
+  )
+  |> list.first
+}
+
+/// A snapshot that is no rollback target (any more).
+pub fn not_a_target(store: Store, id: Int) -> Nil {
+  exec(store, "INSERT OR IGNORE INTO start_snapshots (id) VALUES (?)", [
+    sqlight.int(id),
+  ])
+}
+
+/// A snapshot of where a version starts, so replay starts from it. It is
+/// no rollback target.
+pub fn start_snapshot(store: Store, plugin: Plugin) -> Nil {
+  not_a_target(store, snapshot(store, plugin))
+}
+
+/// Other proposals for a plugin that waited for the user: their base is
+/// gone once one is loaded.
+pub fn stale_proposals(store: Store, plugin: String, except: Int) -> Nil {
+  exec(
+    store,
+    "UPDATE proposals SET status = 'stale' WHERE plugin = ? AND status = 'waiting' AND id != ?",
+    [sqlight.text(plugin), sqlight.int(except)],
+  )
+}
+
+/// Failed proposals (or ones that went back with a concern) for a plugin,
+/// based on one user message.
+pub fn failed_proposals(store: Store, plugin: String, message: Int) -> Int {
+  let n =
+    query(
+      store,
+      "SELECT COUNT(*) FROM proposals WHERE plugin = ? AND message = ? AND status IN ('failed', 'concern', 'stale')",
+      [sqlight.text(plugin), sqlight.text(int_text(message))],
+      {
+        use n <- decode.field(0, decode.int)
+        decode.success(n)
+      },
+    )
+  case n {
+    [n] -> n
+    _ -> 0
+  }
+}
+
+/// A proposal is being built and checked. One at a time, for any plugin:
+/// each is a long build and a model call.
+pub fn proposal_checking(store: Store) -> Bool {
+  let n =
+    query(
+      store,
+      "SELECT COUNT(*) FROM proposals WHERE status = 'checking'",
+      [],
+      {
+        use n <- decode.field(0, decode.int)
+        decode.success(n)
+      },
+    )
+  n != [0]
+}
+
+pub fn remove_plugin(store: Store, name: String) -> Nil {
+  exec(store, "DELETE FROM plugins WHERE name = ?", [sqlight.text(name)])
 }

@@ -5,6 +5,8 @@
 //// | `ask`     | a plugin returns `AskUser`                 | `UserAction` to the plugin  |
 //// | `approve` | the gate asks (an `External` tool, rule 3) | the tool runs, or it fails  |
 //// | `unsure`  | the core restarted while an `External` tool ran | redo it, or not        |
+//// | `change`  | a proposed plugin version passed the checks | it is loaded, or not       |
+//// | `resend`  | a plugin was rolled back                   | events go to it again, or not |
 ////
 //// A card keeps exactly what it showed, and the hash of that. An answer must
 //// carry the hash: the user approves what they saw, and nothing else.
@@ -21,6 +23,8 @@ pub type Kind {
   Ask
   Approve
   Unsure
+  Change
+  Resend
 }
 
 pub type Card {
@@ -46,11 +50,17 @@ pub const redo = "重做"
 
 pub const skip = "不要重做"
 
+pub const resend = "重送"
+
+pub const no_resend = "不要重送"
+
 pub fn kind_name(kind: Kind) -> String {
   case kind {
     Ask -> "ask"
     Approve -> "approve"
     Unsure -> "unsure"
+    Change -> "change"
+    Resend -> "resend"
   }
 }
 
@@ -59,6 +69,8 @@ fn kind_from(name: String) -> Result(Kind, Nil) {
     "ask" -> Ok(Ask)
     "approve" -> Ok(Approve)
     "unsure" -> Ok(Unsure)
+    "change" -> Ok(Change)
+    "resend" -> Ok(Resend)
     _ -> Error(Nil)
   }
 }
@@ -239,6 +251,8 @@ pub fn push_line(card: Card) -> String {
     Ask -> card.plugin <> "：" <> first_line(card.title)
     Approve -> card.title <> "，等你批准"
     Unsure -> card.title
+    Change -> card.title <> "，等你批准"
+    Resend -> card.title
   }
 }
 
@@ -299,6 +313,8 @@ fn detail_lines(card: Card) -> List(String) {
 pub fn page(
   cards: List(#(Card, String)),
   held: List(#(String, String, String)),
+  live: List(#(String, String)),
+  plugins: List(#(String, String)),
   error: Option(String),
 ) -> String {
   let error_html = case error {
@@ -320,12 +336,33 @@ pub fn page(
   }
   let cards_html = case cards {
     [] -> "<p>沒有在等你的卡片。</p>"
-    _ -> string.concat(list.map(cards, card_html))
+    _ -> string.concat(list.map(cards, card_html(_, live)))
   }
-  shell("Golem", error_html <> held_html <> "<h2>在等你的卡片</h2>" <> cards_html)
+  let plugins_html = case plugins {
+    [] -> ""
+    _ ->
+      "<h2>Plugin</h2><p class=meta>退回：換回上一版和那時的狀態。</p><ul>"
+      <> string.concat(
+        list.map(plugins, fn(p) {
+          "<li><form method=post action=/rollback><b>"
+          <> escape(p.0)
+          <> "</b> <span class=meta>"
+          <> escape(p.1)
+          <> "</span> "
+          <> hidden("plugin", p.0)
+          <> hidden("version", p.1)
+          <> "<button>退回</button></form></li>"
+        }),
+      )
+      <> "</ul>"
+  }
+  shell(
+    "Golem",
+    error_html <> held_html <> "<h2>在等你的卡片</h2>" <> cards_html <> plugins_html,
+  )
 }
 
-fn card_html(pair: #(Card, String)) -> String {
+fn card_html(pair: #(Card, String), live: List(#(String, String))) -> String {
   let #(card, hash) = pair
   let details = detail_lines(card)
   "<section><h3>"
@@ -335,7 +372,12 @@ fn card_html(pair: #(Card, String)) -> String {
   <> "</p>"
   <> case card.body {
     "" -> ""
-    body -> "<p>" <> escape(body) <> "</p>"
+    body -> "<p class=body>" <> escape(body) <> "</p>"
+  }
+  // Live text (the shadow's counts) is not part of what the hash covers.
+  <> case list.key_find(live, card.id) {
+    Ok(text) -> "<p class=live>" <> escape(text) <> "</p>"
+    Error(Nil) -> ""
   }
   <> case details {
     [] -> ""
@@ -370,7 +412,7 @@ pub fn login_page(error: Option(String)) -> String {
 fn shell(title: String, body: String) -> String {
   "<!doctype html><html lang=zh-Hant><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>"
   <> escape(title)
-  <> "</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:1rem auto;padding:0 1rem}section{border:1px solid #ccc;border-radius:8px;padding:.5rem 1rem;margin:1rem 0}pre{white-space:pre-wrap;background:#f4f4f4;padding:.5rem}.meta{color:#666;font-size:.85rem}.error{color:#b00}button{font-size:1rem;margin:.25rem}</style></head><body><h1>Golem</h1>"
+  <> "</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:1rem auto;padding:0 1rem}section{border:1px solid #ccc;border-radius:8px;padding:.5rem 1rem;margin:1rem 0}pre{white-space:pre-wrap;background:#f4f4f4;padding:.5rem}.meta{color:#666;font-size:.85rem}.error{color:#b00}.body,.live{white-space:pre-wrap}.live{background:#eef6ff;padding:.5rem}button{font-size:1rem;margin:.25rem}</style></head><body><h1>Golem</h1>"
   <> body
   <> "</body></html>"
 }

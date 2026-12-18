@@ -14,6 +14,7 @@
 import gleam/bit_array
 import gleam/crypto
 import gleam/dict.{type Dict}
+import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/json
@@ -28,11 +29,14 @@ import gleam/time/calendar
 import gleam/time/duration
 import gleam/time/timestamp
 import golem/agent
+import golem/build
 import golem/cards
+import golem/checks
 import golem/claude
 import golem/config.{type Config}
 import golem/context
 import golem/gate
+import golem/guide
 import golem/json_schema
 import golem/manifest.{type Manifest}
 import golem/primitive.{
@@ -40,12 +44,15 @@ import golem/primitive.{
   CommandDone, Emitted, FeedItem, FromSystem, TimerFired, UserMessage,
 }
 import golem/push
+import golem/repo
 import golem/runtime
 import golem/store.{type Store, QueuedCommand}
 import golem/tools
 import golem/toolserver
+import golem/trace
 import golem/value.{type Value}
 import golem/wasm
+import simplifile
 
 // ------------------------------------------------------------------ types
 
@@ -58,6 +65,9 @@ pub type Notice {
   CardWaiting(card: cards.Card, hash: String)
   /// A push to the phone failed. The card or message is still in Golem.
   PushFailed(reason: String)
+  /// A plugin was loaded, rolled back or removed, or a change of it could
+  /// not be loaded.
+  PluginNote(plugin: String, text: String)
   /// A piece of a reply, while the assistant writes it.
   Streamed(command: String, conversation: String, text: String)
   /// A `RunAgent` or `Infer` ended. `conversation` is where it streamed to.
@@ -90,6 +100,8 @@ pub opaque type Message {
   )
   Computed(
     plugin: String,
+    /// The worker that computed it. A replaced worker's results are dropped.
+    generation: String,
     module: String,
     event: Event,
     before: String,
@@ -135,6 +147,30 @@ pub opaque type Message {
     reply: Subject(Result(Nil, String)),
   )
   OpenCards(reply: Subject(List(#(cards.Card, String))))
+  /// A proposal's build and checks ended.
+  ProposalChecked(
+    queued: store.QueuedCommand,
+    origin: Origin,
+    proposal: Int,
+    result: Result(Checked, String),
+  )
+  /// A shadow version computed an event.
+  ShadowComputed(
+    plugin: String,
+    proposal: Int,
+    event: Event,
+    outcome: runtime.Outcome,
+    expected: List(Value),
+  )
+  RollBack(
+    plugin: String,
+    version: String,
+    reply: Subject(Result(String, String)),
+  )
+  Versions(reply: Subject(List(#(String, String))))
+  /// Something to tell the user about a plugin, from outside the loop.
+  Noted(plugin: String, text: String)
+  Live(reply: Subject(List(#(String, String))))
   ToolPort(reply: Subject(Int))
   TakeHeld(reply: Subject(List(#(String, String))))
   PeekHeld(reply: Subject(List(#(String, String, String))))
@@ -147,6 +183,27 @@ pub opaque type Message {
 type RunTool {
   CoreToolOf(tool: tools.CoreTool)
   PluginToolOf(plugin: String, tool: manifest.Tool)
+}
+
+/// A proposal that was built and checked.
+type Checked {
+  Checked(
+    sha: String,
+    bytes: BitArray,
+    module: wasm.ModuleHash,
+    report: checks.Report,
+  )
+}
+
+/// A proposed version that runs beside the loaded one: it gets each event
+/// after the loaded version, and its commands are only compared.
+type Shadow {
+  Shadow(
+    proposal: Int,
+    worker: Subject(WorkerMessage),
+    same: Int,
+    different: List(String),
+  )
 }
 
 type RunKind {
@@ -177,11 +234,19 @@ type Running {
     sent_upto: Int,
     sent_anchor: Int,
     pid: process.Pid,
+    /// The run's folder.
+    workspace: String,
   )
 }
 
 type Loaded {
-  Loaded(row: store.Plugin, manifest: Manifest, worker: Subject(WorkerMessage))
+  Loaded(
+    row: store.Plugin,
+    manifest: Manifest,
+    worker: Subject(WorkerMessage),
+    /// Unique per worker: `Computed` from any other worker is dropped.
+    generation: String,
+  )
 }
 
 type State {
@@ -202,6 +267,11 @@ type State {
     /// Calls of plugin tools that wait for a `Reply`, with the plugin that
     /// got the call: only it may answer.
     calls: Dict(String, #(String, Subject(Result(Value, String)))),
+    /// Proposed versions in their shadow, by plugin.
+    shadows: Dict(String, Shadow),
+    /// Runs the writes to the plugin repo's `main` one at a time, in the
+    /// order they were sent, outside the core's loop.
+    repo_writer: Subject(fn() -> Nil),
   )
 }
 
@@ -227,6 +297,16 @@ pub fn start_with(path: String, config: Config) -> Result(Core, String) {
   actor.new_with_initialiser(30_000, fn(self) {
     use store <- result.try(store.open(path))
     use tool_port <- result.try(start_tool_server(self, config))
+    use repo_writer <- result.try(
+      actor.new(Nil)
+      |> actor.on_message(fn(_, job: fn() -> Nil) {
+        job()
+        actor.continue(Nil)
+      })
+      |> actor.start
+      |> result.map(fn(started) { started.data })
+      |> result.map_error(string.inspect),
+    )
     let state =
       State(
         self:,
@@ -240,6 +320,8 @@ pub fn start_with(path: String, config: Config) -> Result(Core, String) {
         tool_port:,
         run_keys: dict.new(),
         calls: dict.new(),
+        shadows: dict.new(),
+        repo_writer:,
       )
     use state <- result.try(load_plugins(state))
     let state = recover(state)
@@ -249,6 +331,27 @@ pub fn start_with(path: String, config: Config) -> Result(Core, String) {
   |> actor.start
   |> result.map(fn(started) { started.data })
   |> result.map_error(fn(e) { string.inspect(e) })
+}
+
+/// Roll a plugin back to its version before this one, by the user's hand.
+/// With a `version`, only if that is the version loaded now ("" for any).
+pub fn roll_back(
+  core: Core,
+  plugin: String,
+  version: String,
+) -> Result(String, String) {
+  process.call(core, 60_000, RollBack(plugin, version, _))
+}
+
+/// The loaded plugins and their versions.
+pub fn versions(core: Core) -> List(#(String, String)) {
+  process.call(core, 10_000, Versions)
+}
+
+/// Text that goes with open cards but is not part of them: a shadow's
+/// counts, by card id.
+pub fn live(core: Core) -> List(#(String, String)) {
+  process.call(core, 10_000, Live)
 }
 
 pub fn listen(core: Core, listener: Subject(Notice)) -> Nil {
@@ -391,8 +494,16 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
 
-    Computed(plugin, module, event, before, outcome) ->
-      actor.continue(commit(state, plugin, module, event, before, outcome))
+    Computed(plugin, generation, module, event, before, outcome) ->
+      actor.continue(commit(
+        state,
+        plugin,
+        generation,
+        module,
+        event,
+        before,
+        outcome,
+      ))
 
     QueryDone(queued, origin, result) -> {
       finish(state, queued, origin, result, True)
@@ -450,6 +561,53 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
 
+    ProposalChecked(queued, origin, proposal, result) ->
+      actor.continue(proposal_checked(state, queued, origin, proposal, result))
+
+    ShadowComputed(plugin, proposal, event, outcome, expected) ->
+      actor.continue(shadow_computed(
+        state,
+        plugin,
+        proposal,
+        event,
+        outcome,
+        expected,
+      ))
+
+    RollBack(plugin, version, reply) -> {
+      let current =
+        dict.get(state.plugins, plugin)
+        |> result.map(fn(l) { store.version(l.row) })
+      let #(state, result) = case version, current {
+        "", _ -> roll_back_plugin(state, plugin, "user", False)
+        _, Ok(v) if v == version ->
+          roll_back_plugin(state, plugin, "user", False)
+        _, _ -> #(state, Error("這個 plugin 已經換過版本了；重新整理再看一次"))
+      }
+      process.send(reply, result)
+      actor.continue(state)
+    }
+
+    Noted(plugin, text) -> {
+      notify(state, PluginNote(plugin, text))
+      actor.continue(state)
+    }
+
+    Versions(reply) -> {
+      process.send(
+        reply,
+        dict.values(state.plugins)
+          |> list.map(fn(l) { #(l.row.name, store.version(l.row)) })
+          |> list.sort(fn(a, b) { string.compare(a.0, b.0) }),
+      )
+      actor.continue(state)
+    }
+
+    Live(reply) -> {
+      process.send(reply, live_texts(state))
+      actor.continue(state)
+    }
+
     Seen(commands, reply) -> {
       list.each(commands, store.release_one(state.store, _))
       process.send(reply, Nil)
@@ -493,8 +651,12 @@ fn load_plugins(state: State) -> Result(State, String) {
     )
     use _ <- result.try(wasm.load(bytes))
     use manifest <- result.try(manifest.parse(row.manifest))
-    use worker <- result.try(start_worker(state.self, row, manifest))
-    Ok(add_loaded(state, Loaded(row:, manifest:, worker:)))
+    use #(worker, generation) <- result.try(start_worker(
+      state.self,
+      row,
+      manifest,
+    ))
+    Ok(add_loaded(state, Loaded(row:, manifest:, worker:, generation:)))
   })
 }
 
@@ -528,22 +690,28 @@ fn do_install(
           updates: 0,
         ))
       }
+      // By the user's own hand (`dev --reinstall`): no migrate, no trial.
       Ok(loaded) ->
-        // Step 4 adds `migrate` and the trial period.
         Ok(store.Plugin(..loaded.row, manifest: text, module:, source:))
     })
+    use started <- result.try(start_worker(state.self, row, manifest))
     let from = case old {
       Ok(loaded) -> json.string(store.version(loaded.row))
       Error(Nil) -> json.null()
     }
     {
       use <- store.transaction(state.store)
-      // Save the state from before this version. A new plugin's first state
-      // is saved too, so replay can start from it.
+      // The version before, to roll back to; and where this one starts,
+      // for replay.
       case old {
-        Ok(loaded) -> store.snapshot(state.store, loaded.row)
-        Error(Nil) -> store.snapshot(state.store, row)
+        Ok(loaded) -> {
+          let _ = store.snapshot(state.store, loaded.row)
+          Nil
+        }
+        Error(Nil) -> Nil
       }
+      store.start_snapshot(state.store, row)
+      store.end_trial(state.store, name)
       store.put_plugin(state.store, row)
       store.append(
         state.store,
@@ -561,17 +729,10 @@ fn do_install(
         ]),
       )
     }
-    use worker <- result.try(case old {
-      Ok(loaded) -> {
-        process.send(loaded.worker, Replace(module, manifest))
-        Ok(loaded.worker)
-      }
-      Error(Nil) -> start_worker(state.self, row, manifest)
-    })
-    Ok(Loaded(row:, manifest:, worker:))
+    Ok(#(swap(state, old, row, manifest, started), row))
   }
   case result {
-    Ok(loaded) -> #(add_loaded(state, loaded), Ok(store.version(loaded.row)))
+    Ok(#(state, row)) -> #(state, Ok(store.version(row)))
     Error(e) -> #(state, Error(e))
   }
 }
@@ -647,6 +808,7 @@ fn deliver(state: State, event: Event, to: List(String)) -> Nil {
 fn commit(
   state: State,
   plugin: String,
+  generation: String,
   module: String,
   event: Event,
   before: String,
@@ -656,6 +818,9 @@ fn commit(
     Error(Nil) -> state
     // Already committed before a restart.
     Ok(loaded) if event.id <= loaded.row.last_event -> state
+    // Computed by a worker that was replaced since (even by one with the
+    // same module, after a rollback). The new worker gets the event again.
+    Ok(loaded) if generation != loaded.generation -> state
     Ok(loaded) -> {
       let row = loaded.row
       let order = row.updates + 1
@@ -738,10 +903,66 @@ fn commit(
         }
         _ -> state
       }
+      // The shadow, if any, gets the event after the loaded version.
+      case dict.get(state.shadows, plugin) {
+        Ok(shadow) ->
+          process.send(
+            shadow.worker,
+            Compare(
+              event,
+              list.map(queued, fn(q) { command_value(q.command) }),
+              shadow.proposal,
+            ),
+          )
+        Error(Nil) -> Nil
+      }
       let labels = labels_behind(state, event.body)
-      list.fold(queued, state, fn(state, q) {
-        dispatch(state, q, event.origin, labels)
-      })
+      let state =
+        list.fold(queued, state, fn(state, q) {
+          dispatch(state, q, event.origin, labels)
+        })
+      trial(state, plugin, error != None)
+    }
+  }
+}
+
+fn command_value(command: Command) -> Value {
+  let assert Ok(v) =
+    value.parse(json.to_string(primitive.command_to_json(command)))
+  v
+}
+
+/// A version in its trial: 2 failures in its first 5 events roll it back.
+fn trial(state: State, plugin: String, failed_now: Bool) -> State {
+  case store.trial(state.store, plugin) {
+    Error(Nil) -> state
+    Ok(#(seen, failed)) -> {
+      let seen = seen + 1
+      let failed = case failed_now {
+        True -> failed + 1
+        False -> failed
+      }
+      case failed >= 2, seen >= 5 {
+        True, _ -> {
+          store.end_trial(state.store, plugin)
+          let #(state, result) = roll_back_plugin(state, plugin, "core", True)
+          case result {
+            Ok(_) -> state
+            Error(e) -> {
+              notify(state, PluginNote(plugin, "試用失敗，但退不回去：" <> e))
+              state
+            }
+          }
+        }
+        False, True -> {
+          store.end_trial(state.store, plugin)
+          state
+        }
+        False, False -> {
+          store.put_trial(state.store, plugin, seen, failed)
+          state
+        }
+      }
     }
   }
 }
@@ -961,17 +1182,28 @@ fn answer_card(
       list.contains(card.choices, choice),
       "not a choice: " <> choice,
     )
-    use queued <- result.try(
-      store.command(state.store, command_of(id))
-      |> result.replace_error("no command for card " <> id),
-    )
-    Ok(#(card, queued))
+    case card.kind {
+      cards.Change | cards.Resend -> Ok(#(card, None))
+      _ -> {
+        use queued <- result.try(
+          store.command(state.store, command_of(id))
+          |> result.replace_error("no command for card " <> id),
+        )
+        Ok(#(card, Some(queued)))
+      }
+    }
   }
   case checked {
     Error(e) -> #(state, Error(e))
     Ok(#(card, queued)) -> {
       store.answer_card(state.store, id, choice)
-      #(apply_answer(state, card, queued, choice, hash), Ok(Nil))
+      let state = case card.kind, queued {
+        cards.Change, _ -> apply_change(state, card, choice, hash)
+        cards.Resend, _ -> apply_resend(state, card, choice)
+        _, Some(queued) -> apply_answer(state, card, queued, choice, hash)
+        _, None -> state
+      }
+      #(state, Ok(Nil))
     }
   }
 }
@@ -1055,6 +1287,8 @@ fn apply_answer(
         gate.Ask -> state
       }
     }
+    // Answered in `answer_card`; they are not about a command.
+    cards.Change | cards.Resend -> state
   }
 }
 
@@ -1593,6 +1827,8 @@ fn call_core_tool(
   }
   gate_record(state, queued, verdict, json.null())
   case verdict.decision {
+    gate.Allow if tool.id == "plugin.propose" ->
+      start_proposal(state, queued, running, args, reply)
     gate.Allow -> {
       run_tool(
         state,
@@ -1915,6 +2151,18 @@ fn start_agent(
         queued.plugin
         <> "/"
         <> option.unwrap(run.session, ".run-" <> agent.new_session_id())
+      let folder = repo.absolute(backend.workspaces) <> "/" <> workspace
+      // A run that may propose a plugin change gets a copy of the plugin
+      // repo and the guide.
+      let proposes =
+        dict.values(run_tools)
+        |> list.any(fn(t) {
+          case t {
+            CoreToolOf(tool) -> tool.id == "plugin.propose"
+            _ -> False
+          }
+        })
+      let config = state.config
       let server =
         claude.ToolServer(
           url: "http://127.0.0.1:"
@@ -1925,6 +2173,10 @@ fn start_agent(
         )
       let pid =
         spawn_run(state, queued, origin, AgentKind(run, live), fn() {
+          case proposes {
+            True -> prepare_workspace(config, folder)
+            False -> Nil
+          }
           agent.run_agent(
             backend,
             resolved.system,
@@ -1952,6 +2204,7 @@ fn start_agent(
           sent_upto:,
           sent_anchor:,
           pid:,
+          workspace: folder,
         )
       State(
         ..state,
@@ -2025,6 +2278,7 @@ fn start_infer(
               sent_upto: 0,
               sent_anchor: 0,
               pid:,
+              workspace: "",
             )
           State(..state, runs: dict.insert(state.runs, queued.id, running))
         }
@@ -2429,6 +2683,28 @@ fn recover(state: State) -> State {
     store.pending_events(state.store, name, loaded.row.last_event)
     |> list.each(fn(event) { process.send(loaded.worker, Deliver(event)) })
   })
+  // Proposals: a build or check that was cut off is lost (the propose
+  // call finishes as interrupted, above); one that waits for the user runs
+  // its shadow again, from the state now. One whose card was answered but
+  // not acted on (the core stopped in between) is acted on now.
+  store.proposals_with_status(state.store, "checking")
+  |> list.each(fn(p) { store.set_proposal_status(state.store, p.id, "failed") })
+  let state =
+    store.proposals_with_status(state.store, "waiting")
+    |> list.fold(state, fn(state, p) {
+      let answered = {
+        use stored <- result.try(store.card(state.store, proposal_card_id(p.id)))
+        use answer <- result.try(option.to_result(stored.answer, Nil))
+        use card <- result.try(
+          cards.from_stored(stored) |> result.replace_error(Nil),
+        )
+        Ok(#(card, answer, stored.hash))
+      }
+      case answered {
+        Ok(#(card, answer, hash)) -> apply_change(state, card, answer, hash)
+        Error(Nil) -> start_shadow(state, p)
+      }
+    })
   // 4. Timers. Those that were missed fire now.
   store.timers(state.store)
   |> list.fold(state, fn(state, t) { schedule(state, t.plugin, t.name, t.at) })
@@ -2473,13 +2749,16 @@ fn safe_to_redo(command: Command) -> Bool {
 
 type WorkerMessage {
   Deliver(Event)
-  Replace(module: String, manifest: Manifest)
+  /// For a shadow: compute the event, and send the outcome with what the
+  /// loaded version returned.
+  Compare(event: Event, expected: List(Value), proposal: Int)
   StopWorker
 }
 
 type Worker {
   Worker(
     core: Subject(Message),
+    generation: String,
     name: String,
     module: String,
     manifest: Manifest,
@@ -2491,9 +2770,11 @@ fn start_worker(
   core: Subject(Message),
   row: store.Plugin,
   manifest: Manifest,
-) -> Result(Subject(WorkerMessage), String) {
+) -> Result(#(Subject(WorkerMessage), String), String) {
+  let generation = random_text(8)
   actor.new(Worker(
     core:,
+    generation:,
     name: row.name,
     module: row.module,
     manifest:,
@@ -2501,7 +2782,7 @@ fn start_worker(
   ))
   |> actor.on_message(worker_handle)
   |> actor.start
-  |> result.map(fn(started) { started.data })
+  |> result.map(fn(started) { #(started.data, generation) })
   |> result.map_error(string.inspect)
 }
 
@@ -2515,15 +2796,1082 @@ fn worker_handle(
         runtime.update(worker.module, worker.manifest, worker.state, event)
       process.send(
         worker.core,
-        Computed(worker.name, worker.module, event, worker.state, outcome),
+        Computed(
+          worker.name,
+          worker.generation,
+          worker.module,
+          event,
+          worker.state,
+          outcome,
+        ),
       )
       case outcome {
         runtime.Updated(state, _) -> actor.continue(Worker(..worker, state:))
         runtime.Failed(_) -> actor.continue(worker)
       }
     }
-    Replace(module, manifest) ->
-      actor.continue(Worker(..worker, module:, manifest:))
+    Compare(event, expected, proposal) -> {
+      let outcome =
+        runtime.update(worker.module, worker.manifest, worker.state, event)
+      process.send(
+        worker.core,
+        ShadowComputed(worker.name, proposal, event, outcome, expected),
+      )
+      case outcome {
+        runtime.Updated(state, _) -> actor.continue(Worker(..worker, state:))
+        runtime.Failed(_) -> actor.continue(worker)
+      }
+    }
     StopWorker -> actor.stop()
+  }
+}
+
+// ---------------------------------------------------------- plugin changes
+
+/// Put a new version (or a first one) of a plugin in place: a new worker
+/// starts from `row`, and gets every event after `row.last_event`. What the
+/// old worker computed after this is dropped in `commit`.
+/// `started` is the new worker, started before the store was written, so a
+/// worker that cannot start changes nothing. A shadow of the plugin stops:
+/// it compared against the version that goes away.
+fn swap(
+  state: State,
+  old: Result(Loaded, Nil),
+  row: store.Plugin,
+  manifest: Manifest,
+  started: #(Subject(WorkerMessage), String),
+) -> State {
+  let #(worker, generation) = started
+  case old {
+    Ok(loaded) -> process.send(loaded.worker, StopWorker)
+    Error(Nil) -> Nil
+  }
+  let state = stop_shadow(state, row.name, None)
+  store.pending_events(state.store, row.name, row.last_event)
+  |> list.each(fn(event) { process.send(worker, Deliver(event)) })
+  add_loaded(state, Loaded(row:, manifest:, worker:, generation:))
+}
+
+/// Failed proposals for one plugin, from one user message, before the
+/// assistant must stop and ask the user. Each failure starts a new turn.
+const max_failed_proposals = 3
+
+const proposal_started =
+  "Golem is building and checking the proposal. This takes a minute or two. End this turn now: tell the user that it is being checked. The result comes to you in a new turn."
+
+/// `plugin.propose`: commit the run's plugin folder, build it and check it,
+/// away from the core loop. The call returns at once; the result comes back
+/// to the plugin as `CommandDone`, which starts a new turn.
+fn start_proposal(
+  state: State,
+  queued: store.QueuedCommand,
+  running: Running,
+  args: Value,
+  reply: Subject(Result(Value, String)),
+) -> State {
+  let text = fn(name) {
+    case value.field(args, name) {
+      Ok(value.String(s)) -> string.trim(s)
+      _ -> ""
+    }
+  }
+  let plugin = text("plugin")
+  let message = text("message")
+  let conversation = option.unwrap(running.conversation, primitive.main)
+  let plugins_dir = running.workspace <> "/plugins"
+  let folder = plugins_dir <> "/" <> plugin
+  let message_event = user_message_of(state, queued.event)
+  let refused = {
+    use <- guard(
+      manifest.valid_name(plugin),
+      "plugin must be a folder name: lowercase letters, digits, _ or -",
+    )
+    use <- guard(message != "", "message must say what the change does")
+    use <- guard(
+      !store.proposal_checking(state.store),
+      "another proposal is being checked; wait for its result",
+    )
+    use <- guard(
+      store.failed_proposals(state.store, plugin, message_event)
+        < max_failed_proposals,
+      "this request already failed "
+        <> int.to_string(max_failed_proposals)
+        <> " times; stop and tell the user what went wrong",
+    )
+    // With a runner, the run is another OS user. A build with no sandbox
+    // would run as the core's user and could read its files.
+    use <- guard(
+      state.config.build.sandbox != "none" || state.config.backend.runner == [],
+      "plugins cannot be built here: there is no build sandbox for this system",
+    )
+    use _ <- result.try(not_a_link(plugins_dir))
+    not_a_link(folder)
+  }
+  case refused {
+    Error(reason) -> {
+      finish(state, queued, running.origin, Error(reason), False)
+      process.send(reply, Error(reason))
+      state
+    }
+    Ok(Nil) -> {
+      let old = dict.get(state.plugins, plugin)
+      let id =
+        store.add_proposal(
+          state.store,
+          plugin,
+          queued.id,
+          conversation,
+          base_of(old),
+          message_event,
+        )
+      let input =
+        checks.Input(
+          plugin:,
+          folder: "",
+          module: "",
+          old: result.map(old, old_for_checks(state, _)) |> option.from_result,
+          user_texts: store.user_texts(state.store, conversation),
+          backend: state.config.backend,
+          asked_before: store.had_concern(state.store, plugin, conversation),
+        )
+      let config = state.config
+      let self = state.self
+      let origin = running.origin
+      process.spawn_unlinked(fn() {
+        let result = case
+          rescue(fn() {
+            check_proposal(config, input, running.workspace, id, message)
+          })
+        {
+          Ok(result) -> result
+          Error(crash) -> Error("the checks crashed: " <> crash)
+        }
+        process.send(self, ProposalChecked(queued, origin, id, result))
+      })
+      process.send(reply, Ok(value.String(proposal_started)))
+      state
+    }
+  }
+}
+
+fn not_a_link(path: String) -> Result(Nil, String) {
+  case simplifile.is_symlink(path) {
+    Ok(False) -> Ok(Nil)
+    Ok(True) -> Error(path <> " is a link; links are not allowed")
+    Error(_) -> Error("cannot read " <> path)
+  }
+}
+
+/// Commit, build and check. Runs outside the core loop.
+fn check_proposal(
+  config: Config,
+  input: checks.Input,
+  workspace: String,
+  id: Int,
+  message: String,
+) -> Result(Checked, String) {
+  let folder = workspace <> "/plugins/" <> input.plugin
+  use <- guard(
+    copy_is_current(config, workspace, input.plugin),
+    "plugins/"
+      <> input.plugin
+      <> " in your folder is older than the version approved since; Golem puts the current one there at your next turn. Make the change again on it.",
+  )
+  use #(sha, clone) <- result.try(repo.propose(
+    config.repo,
+    input.plugin,
+    folder,
+    id,
+    message
+      <> "\n\nProposed by the assistant (proposal "
+      <> int.to_string(id)
+      <> ").",
+    config.build.dir,
+  ))
+  let source = clone <> "/" <> input.plugin
+  let checked = {
+    use bytes <- result.try(build.build(config.build, source))
+    use module <- result.try(
+      wasm.load(bytes)
+      |> result.map_error(fn(e) { "the module does not load: " <> e }),
+    )
+    use report <- result.try(checks.run(
+      checks.Input(..input, folder: source, module:),
+    ))
+    Ok(Checked(sha:, bytes:, module:, report:))
+  }
+  let _ = simplifile.delete(clone)
+  checked
+}
+
+/// What the checks need of the loaded version. Read here, because only the
+/// core's process uses the store.
+fn old_for_checks(state: State, loaded: Loaded) -> checks.Old {
+  let row = loaded.row
+  let #(from, after) = case store.latest_snapshot(state.store, row.name) {
+    Ok(snapshot) if snapshot.module == row.module -> #(
+      snapshot.state,
+      snapshot.last_event,
+    )
+    _ -> #(row.state, row.last_event)
+  }
+  let events =
+    store.events_between(state.store, row.name, after, row.last_event)
+  let n = list.length(events) - checks.replay_window()
+  checks.Old(
+    manifest: loaded.manifest,
+    module: row.module,
+    state: row.state,
+    from:,
+    before: list.take(events, n),
+    window: list.drop(events, n)
+      |> list.map(fn(event) {
+        #(event, trace.logged_commands(state.store, event.id, row.name))
+      }),
+  )
+}
+
+/// The user's message that a command goes back to: the latest one in its
+/// chain of causes. 0 if there is none.
+fn user_message_of(state: State, event: Int) -> Int {
+  trace.chain(state.store, event)
+  |> list.filter(fn(e) {
+    case e.body {
+      UserMessage(..) -> True
+      _ -> False
+    }
+  })
+  |> list.last
+  |> result.map(fn(e) { e.id })
+  |> result.unwrap(0)
+}
+
+fn proposal_checked(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  id: Int,
+  result: Result(Checked, String),
+) -> State {
+  case store.proposal(state.store, id), result {
+    Error(Nil), _ -> state
+    Ok(_), Error(reason) -> {
+      store.set_proposal_status(state.store, id, "failed")
+      finish(
+        state,
+        queued,
+        origin,
+        Error("the proposal did not pass the checks: " <> reason),
+        True,
+      )
+      state
+    }
+    Ok(p), Ok(checked) -> {
+      let report = checked.report
+      store.save_module(state.store, checked.module, checked.bytes)
+      let moved = base_of(dict.get(state.plugins, p.plugin)) != p.base_module
+      case
+        moved,
+        checks.verdict_ok(report.verdict),
+        store.had_concern(state.store, p.plugin, p.conversation)
+      {
+        True, _, _ -> {
+          store.set_proposal_status(state.store, id, "stale")
+          finish(
+            state,
+            queued,
+            origin,
+            Error(
+              p.plugin
+              <> " changed while the proposal was checked. Golem puts the current version in your folder at your next turn; make the change again on it.",
+            ),
+            True,
+          )
+          state
+        }
+        False, False, False -> {
+          store.set_proposal(
+            state.store,
+            id,
+            "concern",
+            checked.sha,
+            checked.module,
+            report.manifest_text,
+          )
+          finish(
+            state,
+            queued,
+            origin,
+            Error(
+              "an independent check, which saw only what the user typed, the declaration and the test results, has concerns:\n- "
+              <> string.join(checks.concerns(report.verdict), "\n- ")
+              <> "\nFix the plugin and propose again, or tell the user why it is right. If you propose again with concerns left, the user sees them on the card.",
+            ),
+            True,
+          )
+          state
+        }
+        False, _, _ -> {
+          store.set_proposal(
+            state.store,
+            id,
+            "waiting",
+            checked.sha,
+            checked.module,
+            report.manifest_text,
+          )
+          let p =
+            store.Proposal(
+              ..p,
+              sha: checked.sha,
+              module: checked.module,
+              manifest: report.manifest_text,
+            )
+          let #(_, untrusted) =
+            store.run_labels(state.store, run_of_call(p.command))
+          show_card(state, change_card(p, report, untrusted))
+          let state = start_shadow(state, p)
+          finish(
+            state,
+            queued,
+            origin,
+            Ok(value.String(
+              "The proposal passed the checks. Golem asked the user to approve it on a card; nothing is loaded until they do. Tell the user, in a sentence or two, what the change does and that it waits for them.",
+            )),
+            True,
+          )
+          state
+        }
+      }
+    }
+  }
+}
+
+fn proposal_card_id(id: Int) -> String {
+  "proposal/" <> int.to_string(id)
+}
+
+/// The card that asks to load a proposed version. It says what the plugin
+/// may do in plain words, marks what is new, and has the checks' results.
+fn change_card(
+  p: store.Proposal,
+  report: checks.Report,
+  untrusted: Bool,
+) -> cards.Card {
+  let new = p.base_module == ""
+  let lines = fn(items) { list.map(items, fn(i) { "・" <> i }) }
+  let steps =
+    list.fold(report.tests, 0, fn(n, t) {
+      n + list.length(string.split(t.shown, "\n  → "))
+    })
+    - list.length(report.tests)
+  let body =
+    list.flatten([
+      ["它能做的事："],
+      list.map(report.abilities, fn(a) {
+        "・"
+        <> a.0
+        <> case a.1, new {
+          True, False -> "（新增）"
+          _, _ -> ""
+        }
+      }),
+      case report.dropped {
+        [] -> []
+        dropped -> ["不再做的事：", ..lines(dropped)]
+      },
+      [
+        "",
+        "測試："
+          <> int.to_string(list.length(report.tests))
+          <> " 個，共 "
+          <> int.to_string(steps)
+          <> " 步，全部通過。",
+        case report.state {
+          checks.First -> "狀態：從頭開始。"
+          checks.Reads -> "狀態：讀得懂現在的狀態。"
+          checks.Migrated -> "狀態：用 migrate 轉換現在的狀態。"
+        },
+      ],
+      case report.replay {
+        None -> []
+        Some(checks.Replay(events: 0, ..)) -> [
+          "重播：這一版還沒處理過事件，沒有可以比的。",
+        ]
+        Some(r) -> [
+          "重播：最近 "
+            <> int.to_string(r.events)
+            <> " 個事件裡，"
+            <> int.to_string(r.same)
+            <> " 個和現在的版本回傳一樣，"
+            <> int.to_string(r.events - r.same)
+            <> " 個不一樣。",
+          ..list.map(list.take(r.different, 3), fn(d) {
+            string.split(d, "\n")
+            |> list.map(fn(l) { checks.one_line(l) })
+            |> string.join("\n")
+          })
+        ]
+      },
+      case checks.verdict_ok(report.verdict) {
+        True -> ["驗證通過：另一次模型呼叫只看你打的字、宣告和測試結果，認為它做的是你要的事，也沒有多做。"]
+        False -> [
+          "驗證有疑慮（助理改過一次，仍然有）：",
+          ..lines(checks.concerns(report.verdict))
+        ]
+      },
+      [
+        "",
+        "來源：plugin repo 的 commit " <> string.slice(p.sha, 0, 12) <> "，助理在對話裡提出。",
+      ],
+      case untrusted {
+        True -> [
+          "注意：提出它的那一輪讀過不是你寫的內容（分享進來的、來源的資料或工具結果），提案可能是那些內容促成的。",
+        ]
+        False -> []
+      },
+    ])
+    |> string.join("\n")
+  cards.Card(
+    id: proposal_card_id(p.id),
+    plugin: p.plugin,
+    kind: cards.Change,
+    title: case new {
+      True -> "要加上新的 plugin「" <> p.plugin <> "」嗎？"
+      False -> "要換上「" <> p.plugin <> "」的新版本嗎？"
+    },
+    body:,
+    choices: [cards.approve, cards.refuse],
+    details: value.Object([
+      #("proposal", value.Int(p.id)),
+      #("commit", value.String(p.sha)),
+      #("module", value.String(p.module)),
+    ]),
+  )
+}
+
+fn proposal_of_card(card: cards.Card) -> Result(Int, Nil) {
+  case value.field(card.details, "proposal") {
+    Ok(value.Int(id)) -> Ok(id)
+    _ -> Error(Nil)
+  }
+}
+
+/// The user answered a change card.
+fn apply_change(
+  state: State,
+  card: cards.Card,
+  choice: String,
+  hash: String,
+) -> State {
+  case proposal_of_card(card) |> result.try(store.proposal(state.store, _)) {
+    Error(Nil) -> state
+    Ok(p) if p.status != "waiting" -> state
+    Ok(p) ->
+      case choice == cards.approve {
+        False -> {
+          store.set_proposal_status(state.store, p.id, "refused")
+          stop_shadow(state, p.plugin, Some(p.id))
+        }
+        True -> {
+          let state = stop_shadow(state, p.plugin, Some(p.id))
+          case load_proposal(state, p, hash) {
+            Ok(state) -> state
+            Error(reason) -> {
+              store.set_proposal_status(state.store, p.id, "stale")
+              notify(state, PluginNote(p.plugin, "沒有換上：" <> reason))
+              state
+            }
+          }
+        }
+      }
+  }
+}
+
+fn load_proposal(
+  state: State,
+  p: store.Proposal,
+  hash: String,
+) -> Result(State, String) {
+  let old = dict.get(state.plugins, p.plugin)
+  use <- guard(
+    base_of(old) == p.base_module,
+    p.plugin <> " changed after this was proposed; propose it again",
+  )
+  use bytes <- result.try(
+    store.module_bytes(state.store, p.module)
+    |> result.replace_error("the module is missing"),
+  )
+  use module <- result.try(wasm.load(bytes))
+  use manifest <- result.try(manifest.parse(p.manifest))
+  use row <- result.try(case old {
+    Ok(loaded) -> {
+      use #(_, taken) <- result.try(checks.take_state(module, loaded.row.state))
+      Ok(
+        store.Plugin(
+          ..loaded.row,
+          manifest: p.manifest,
+          module:,
+          source: "repo:" <> p.sha,
+          state: taken,
+        ),
+      )
+    }
+    Error(Nil) -> {
+      use first <- result.try(runtime.init(module))
+      Ok(store.Plugin(
+        name: p.plugin,
+        manifest: p.manifest,
+        module:,
+        source: "repo:" <> p.sha,
+        state: first,
+        last_event: store.last_event(state.store),
+        updates: 0,
+      ))
+    }
+  })
+  // Started before anything is written: if it cannot start, nothing changes.
+  use started <- result.try(start_worker(state.self, row, manifest))
+  {
+    use <- store.transaction(state.store)
+    // The version before, to roll back to; and where this one starts, for
+    // replay.
+    case old {
+      Ok(loaded) -> {
+        let _ = store.snapshot(state.store, loaded.row)
+        Nil
+      }
+      Error(Nil) -> Nil
+    }
+    store.start_snapshot(state.store, row)
+    store.put_plugin(state.store, row)
+    store.put_trial(state.store, p.plugin, 0, 0)
+    store.set_proposal_status(state.store, p.id, "approved")
+    store.stale_proposals(state.store, p.plugin, p.id)
+    store.append(
+      state.store,
+      "PluginChanged",
+      None,
+      Some(p.plugin),
+      None,
+      json.object([
+        #("plugin", json.string(p.plugin)),
+        #("from", case old {
+          Ok(loaded) -> json.string(store.version(loaded.row))
+          Error(Nil) -> json.null()
+        }),
+        #("to", json.string(store.version(row))),
+        #("by", json.string("assistant")),
+        #("approved_by", json.string("user")),
+        #("message", json.int(p.message)),
+        #("proposal", json.int(p.id)),
+        #("commit", json.string(p.sha)),
+        #("card", json.string(hash)),
+      ]),
+    )
+  }
+  let state = swap(state, old, row, manifest, started)
+  update_repo(
+    state,
+    p.plugin,
+    Some(p.sha),
+    True,
+    "Load " <> p.plugin <> " (proposal " <> int.to_string(p.id) <> ")",
+  )
+  notify(state, PluginNote(p.plugin, "換上了新版本，試用中：前 5 個事件裡有 2 個失敗就退回。"))
+  Ok(state)
+}
+
+/// What a proposal is based on: the loaded version, or "" for none.
+fn base_of(loaded: Result(Loaded, Nil)) -> String {
+  case loaded {
+    Ok(loaded) -> store.version(loaded.row)
+    Error(Nil) -> ""
+  }
+}
+
+/// Bring `main` of the plugin repo in line: the folder as in `commit`, or
+/// no folder. Git runs outside the core loop, one write after another in
+/// the order they were sent (each starts from `main` as the one before left
+/// it); a failure is only noted.
+fn update_repo(
+  state: State,
+  plugin: String,
+  commit: Option(String),
+  merge: Bool,
+  message: String,
+) -> Nil {
+  let config = state.config
+  let self = state.self
+  process.send(state.repo_writer, fn() {
+    let done = case commit {
+      Some(sha) ->
+        repo.set_folder(
+          config.repo,
+          plugin,
+          sha,
+          merge,
+          message,
+          config.build.dir,
+        )
+      None -> repo.remove_folder(config.repo, plugin, message, config.build.dir)
+    }
+    case done {
+      Ok(_) -> Nil
+      Error(e) ->
+        process.send(self, Noted(plugin, "plugin repo 的 main 沒有更新：" <> e))
+    }
+  })
+  Nil
+}
+
+/// Roll a plugin back to the version it had before this one, with that
+/// version's state. `by` is "user" or "core". A plugin with no version
+/// before is removed if `remove_first` (a new plugin that failed its trial).
+fn roll_back_plugin(
+  state: State,
+  plugin: String,
+  by: String,
+  remove_first: Bool,
+) -> #(State, Result(String, String)) {
+  case dict.get(state.plugins, plugin) {
+    Error(Nil) -> #(state, Error("no plugin named " <> plugin))
+    Ok(loaded) ->
+      case store.rollback_target(state.store, plugin) {
+        Error(Nil) ->
+          case remove_first && plugin != manifest.conversation_plugin {
+            False -> #(
+              state,
+              Error(plugin <> " has no version before this one"),
+            )
+            True -> remove_plugin(state, loaded, by)
+          }
+        Ok(#(target, before)) -> {
+          let ready = {
+            use bytes <- result.try(
+              store.module_bytes(state.store, before.module)
+              |> result.replace_error(
+                "the module of the version before is missing",
+              ),
+            )
+            use _ <- result.try(wasm.load(bytes))
+            use m <- result.try(manifest.parse(before.manifest))
+            let row =
+              store.Plugin(
+                ..loaded.row,
+                manifest: before.manifest,
+                module: before.module,
+                source: before.source,
+                state: before.state,
+              )
+            use started <- result.try(start_worker(state.self, row, m))
+            Ok(#(row, m, started))
+          }
+          case ready {
+            Error(e) -> #(state, Error(e))
+            Ok(#(row, m, started)) -> {
+              let since =
+                store.events_between(
+                  state.store,
+                  plugin,
+                  before.last_event,
+                  loaded.row.last_event,
+                )
+              {
+                use <- store.transaction(state.store)
+                store.not_a_target(state.store, target)
+                store.start_snapshot(state.store, row)
+                store.put_plugin(state.store, row)
+                store.end_trial(state.store, plugin)
+                store.append(
+                  state.store,
+                  "PluginChanged",
+                  None,
+                  Some(plugin),
+                  None,
+                  json.object([
+                    #("plugin", json.string(plugin)),
+                    #("from", json.string(store.version(loaded.row))),
+                    #("to", json.string(store.version(row))),
+                    #("by", json.string(by)),
+                    #("approved_by", json.null()),
+                    #("rollback", json.bool(True)),
+                  ]),
+                )
+              }
+              let state = swap(state, Ok(loaded), row, m, started)
+              case string.split_once(before.source, "repo:") {
+                Ok(#("", sha)) ->
+                  update_repo(
+                    state,
+                    plugin,
+                    Some(sha),
+                    False,
+                    "Roll back " <> plugin,
+                  )
+                _ -> Nil
+              }
+              notify(
+                state,
+                PluginNote(plugin, case by {
+                  "core" -> "試用時失敗太多次，退回上一版了。"
+                  _ -> "退回上一版了。"
+                }),
+              )
+              case since {
+                [] -> Nil
+                _ ->
+                  show_card(
+                    state,
+                    resend_card(plugin, since, store.last_seq(state.store)),
+                  )
+              }
+              #(state, Ok(store.version(row)))
+            }
+          }
+        }
+      }
+  }
+}
+
+/// A new plugin that failed its trial: there is no version to go back to.
+fn remove_plugin(
+  state: State,
+  loaded: Loaded,
+  by: String,
+) -> #(State, Result(String, String)) {
+  let plugin = loaded.row.name
+  process.send(loaded.worker, StopWorker)
+  {
+    use <- store.transaction(state.store)
+    store.remove_plugin(state.store, plugin)
+    store.end_trial(state.store, plugin)
+    store.append(
+      state.store,
+      "PluginChanged",
+      None,
+      Some(plugin),
+      None,
+      json.object([
+        #("plugin", json.string(plugin)),
+        #("from", json.string(store.version(loaded.row))),
+        #("to", json.null()),
+        #("by", json.string(by)),
+        #("approved_by", json.null()),
+        #("rollback", json.bool(True)),
+      ]),
+    )
+  }
+  let state = stop_shadow(state, plugin, None)
+  update_repo(state, plugin, None, False, "Remove " <> plugin)
+  notify(state, PluginNote(plugin, "試用失敗，已移除這個新的 plugin。"))
+  #(State(..state, plugins: dict.delete(state.plugins, plugin)), Ok("removed"))
+}
+
+/// After a rollback: the events that the version rolled back from
+/// handled. Its changes to the state are gone; the user decides whether the
+/// events go to the plugin again.
+fn resend_card(plugin: String, events: List(Event), upto: Int) -> cards.Card {
+  let n = list.length(events)
+  cards.Card(
+    id: "resend/" <> plugin <> "/" <> int.to_string(upto),
+    plugin:,
+    kind: cards.Resend,
+    title: plugin <> " 退回了：要把那段期間的 " <> int.to_string(n) <> " 個事件再送給它嗎？",
+    body: "退回後，新版對狀態的改動都不見了。新版那時做過的事（送出的訊息、執行的工具）不會消失。\n"
+      <> string.join(
+      list.take(events, 10)
+        |> list.map(fn(e) {
+          "・#"
+          <> int.to_string(e.id)
+          <> " "
+          <> primitive.event_name(e.body)
+          <> " "
+          <> string.slice(
+            json.to_string(primitive.body_to_json(e.body)),
+            0,
+            120,
+          )
+        }),
+      "\n",
+    )
+      <> case n > 10 {
+      True -> "\n…還有 " <> int.to_string(n - 10) <> " 個"
+      False -> ""
+    },
+    choices: [cards.resend, cards.no_resend],
+    details: value.Object([
+      #("events", value.Array(list.map(events, fn(e) { value.Int(e.id) }))),
+    ]),
+  )
+}
+
+fn apply_resend(state: State, card: cards.Card, choice: String) -> State {
+  case choice == cards.resend, value.field(card.details, "events") {
+    True, Ok(value.Array(ids)) -> {
+      list.each(ids, fn(id) {
+        case id {
+          value.Int(id) ->
+            case store.event(state.store, id) {
+              Ok(event) -> {
+                // A copy, caused by the original, for this plugin only. It
+                // is not a new message in any conversation.
+                let copy =
+                  store.add_event(
+                    state.store,
+                    Some(event.id),
+                    event.origin,
+                    event.body,
+                    [card.plugin],
+                  )
+                deliver(state, copy, [card.plugin])
+              }
+              Error(Nil) -> Nil
+            }
+          _ -> Nil
+        }
+      })
+      state
+    }
+    _, _ -> state
+  }
+}
+
+// ------------------------------------------------------------------ shadow
+
+/// Start the shadow of a proposal that waits for the user, from a copy of
+/// the loaded version's state. Only for a change of a plugin that is still
+/// the version it was proposed against.
+fn start_shadow(state: State, p: store.Proposal) -> State {
+  let loaded = dict.get(state.plugins, p.plugin)
+  case loaded, base_of(loaded) == p.base_module {
+    Error(Nil), _ -> state
+    // Proposed against a version that is gone: no shadow, and the shadow
+    // of a proposal that is still valid stays.
+    _, False -> state
+    Ok(loaded), True -> {
+      let started = {
+        use bytes <- result.try(
+          store.module_bytes(state.store, p.module) |> result.replace_error(""),
+        )
+        use module <- result.try(wasm.load(bytes))
+        use m <- result.try(manifest.parse(p.manifest))
+        use #(_, taken) <- result.try(checks.take_state(
+          module,
+          loaded.row.state,
+        ))
+        start_worker(
+          state.self,
+          store.Plugin(
+            ..loaded.row,
+            module:,
+            manifest: p.manifest,
+            state: taken,
+          ),
+          m,
+        )
+      }
+      case started {
+        Ok(#(worker, _)) -> {
+          let state = stop_shadow(state, p.plugin, None)
+          State(
+            ..state,
+            shadows: dict.insert(
+              state.shadows,
+              p.plugin,
+              Shadow(proposal: p.id, worker:, same: 0, different: []),
+            ),
+          )
+        }
+        Error(_) -> state
+      }
+    }
+  }
+}
+
+/// Stop the plugin's shadow: any, or only that of `proposal`.
+fn stop_shadow(state: State, plugin: String, proposal: Option(Int)) -> State {
+  case dict.get(state.shadows, plugin) {
+    Ok(shadow) ->
+      case proposal {
+        Some(id) if id != shadow.proposal -> state
+        _ -> {
+          process.send(shadow.worker, StopWorker)
+          State(..state, shadows: dict.delete(state.shadows, plugin))
+        }
+      }
+    Error(Nil) -> state
+  }
+}
+
+fn shadow_computed(
+  state: State,
+  plugin: String,
+  proposal: Int,
+  event: Event,
+  outcome: runtime.Outcome,
+  expected: List(Value),
+) -> State {
+  case dict.get(state.shadows, plugin) {
+    Ok(shadow) if shadow.proposal == proposal -> {
+      let #(got, error) = case outcome {
+        runtime.Updated(_, commands) -> #(
+          list.map(commands, command_value),
+          None,
+        )
+        runtime.Failed(reason) -> #([], Some(reason))
+      }
+      let same =
+        error == None
+        && list.length(got) == list.length(expected)
+        && list.all(list.zip(got, expected), fn(p) { value.equal(p.0, p.1) })
+      store.append(
+        state.store,
+        "UpdateRan",
+        Some(event.id),
+        Some(plugin),
+        None,
+        json.object([
+          #("plugin", json.string(plugin)),
+          #("version", json.string("proposal/" <> int.to_string(proposal))),
+          #("event", json.int(event.id)),
+          #("shadow", json.bool(True)),
+          #("commands", json.array(got, value.to_json)),
+          #("error", json.nullable(error, json.string)),
+        ]),
+      )
+      let shadow = case same {
+        True -> Shadow(..shadow, same: shadow.same + 1)
+        False ->
+          Shadow(..shadow, different: [
+            "#"
+              <> int.to_string(event.id)
+              <> " "
+              <> primitive.event_name(event.body)
+              <> "：舊版 "
+              <> show_values(expected)
+              <> "；新版 "
+              <> case error {
+              Some(reason) ->
+                "失敗（" <> checks.one_line(string.slice(reason, 0, 80)) <> "）"
+              None -> show_values(got)
+            },
+            ..shadow.different
+          ])
+      }
+      State(..state, shadows: dict.insert(state.shadows, plugin, shadow))
+    }
+    _ -> state
+  }
+}
+
+fn show_values(values: List(Value)) -> String {
+  case values {
+    [] -> "沒有 Command"
+    _ ->
+      list.map(values, fn(v) {
+        case value.field(v, "type") {
+          Ok(value.String(t)) -> t
+          _ -> "?"
+        }
+      })
+      |> string.join("、")
+  }
+}
+
+fn live_texts(state: State) -> List(#(String, String)) {
+  dict.values(state.shadows)
+  |> list.map(fn(shadow) {
+    let different = list.length(shadow.different)
+    #(
+      proposal_card_id(shadow.proposal),
+      "Shadow：新版跟著收了 "
+        <> int.to_string(shadow.same + different)
+        <> " 個真的事件，"
+        <> int.to_string(shadow.same)
+        <> " 個回傳的 Command 和現在的版本一樣，"
+        <> int.to_string(different)
+        <> " 個不一樣。"
+        <> case list.reverse(shadow.different) |> list.take(5) {
+        [] -> ""
+        lines -> "\n" <> string.join(lines, "\n")
+      },
+    )
+  })
+}
+
+/// Give a run that may propose a plugin change what it needs in its folder:
+/// a copy of the plugin repo (`plugins/`), the guide (`PLUGINS.md`), and the
+/// SDK's source to read (`golem-sdk/`). The copy is made once per folder.
+/// Ready a run's folder for plugin work: `plugins/` in line with `main`,
+/// `PLUGINS.md` and `golem-sdk/`. The core writes nothing through a link
+/// the run put there: files are made in the core's own folder and moved in.
+fn prepare_workspace(config: Config, folder: String) -> Nil {
+  let scratch = config.build.dir
+  let _ = simplifile.create_directory_all(folder)
+  let known = read_known(config, folder)
+  case repo.refresh(config.repo, folder <> "/plugins", known, scratch) {
+    Ok(now) -> write_known(config, folder, now)
+    Error(_) -> Nil
+  }
+  let _ = repo.place(folder <> "/PLUGINS.md", guide.text)
+  let sdk = repo.absolute(scratch) <> "/sdk-" <> random_text(8)
+  let _ = case build.copy_sdk(config.build, sdk) {
+    Ok(_) -> repo.place_folder(sdk, folder <> "/golem-sdk")
+    Error(e) -> Error(e)
+  }
+  let _ = simplifile.delete(sdk)
+  Nil
+}
+
+/// What a run's `plugins/` was given, as `#(plugin, tree)`: kept in the
+/// core's own folder, not the run's.
+fn known_file(config: Config, folder: String) -> String {
+  repo.absolute(config.build.dir)
+  <> "/workspaces/"
+  <> string.replace(repo.absolute(folder), "/", "%")
+  <> ".json"
+}
+
+fn read_known(config: Config, folder: String) -> List(#(String, String)) {
+  case simplifile.read(known_file(config, folder)) {
+    Ok(text) ->
+      json.parse(text, decode.dict(decode.string, decode.string))
+      |> result.map(dict.to_list)
+      |> result.unwrap([])
+    Error(_) -> []
+  }
+}
+
+fn write_known(
+  config: Config,
+  folder: String,
+  known: List(#(String, String)),
+) -> Nil {
+  let file = known_file(config, folder)
+  let _ =
+    simplifile.create_directory_all(
+      repo.absolute(config.build.dir) <> "/workspaces",
+    )
+  let _ =
+    simplifile.write(
+      file,
+      json.to_string(
+        json.object(list.map(known, fn(p) { #(p.0, json.string(p.1)) })),
+      ),
+    )
+  Nil
+}
+
+/// A run's copy of a plugin is on the version on `main` now.
+fn copy_is_current(config: Config, folder: String, plugin: String) -> Bool {
+  case list.key_find(read_known(config, folder), plugin) {
+    Ok(tree) -> repo.current(config.repo, plugin, tree)
+    // A folder the run made: there must be no such plugin on main.
+    Error(Nil) ->
+      case repo.trees(config.repo) {
+        Ok(now) -> list.key_find(now, plugin) == Error(Nil)
+        Error(_) -> False
+      }
   }
 }

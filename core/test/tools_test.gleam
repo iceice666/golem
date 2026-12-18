@@ -83,9 +83,10 @@ fn as_is(text: String) -> String {
 
 /// The conversation plugin, allowed the core's test tools.
 fn with_test_tools(text: String) -> String {
-  string.replace(
-    text,
-    "tools = []",
+  text
+  |> string.replace("tools = []", "tools = [\"plugin.propose\"]")
+  |> string.replace(
+    "tools = [\"plugin.propose\"]",
     "tools = [\"test.read\", \"test.write\", \"test.send\"]",
   )
 }

@@ -76,6 +76,15 @@ struct StateIn<S> {
     state: S,
 }
 
+/// Whether this version reads a state as its own: the core asks before it
+/// loads a new version, and calls `migrate` if not.
+pub fn reads<S: DeserializeOwned>(ptr: u32, len: u32) -> u64 {
+    match parse::<StateIn<S>>(ptr, len) {
+        Ok(_) => output(&json!({ "reads": true })),
+        Err(e) => error(format!("cannot read the state: {e}")),
+    }
+}
+
 pub fn view<S: DeserializeOwned>(ptr: u32, len: u32, f: fn(&S) -> String) -> u64 {
     match parse::<StateIn<S>>(ptr, len) {
         Ok(i) => output(&json!({ "html": f(&i.state) })),

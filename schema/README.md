@@ -28,12 +28,15 @@ Each function takes `(ptr, len)` of a JSON input written into its memory, and re
 | `golem_update` | `{"state": ..., "event": ...}` | `{"state": ..., "commands": [...]}` |
 | `golem_view` | `{"state": ...}` | `{"html": "..."}` |
 | `golem_migrate` | `{"state": ...}` (the old state) | `{"state": ...}` |
+| `golem_reads` | `{"state": ...}` | `{"reads": true}`, or an error if this version cannot read it |
 | `golem_query` | `{"state": ..., "name": "...", "args": ...}` | `{"result": ...}` |
 
 Any function can return `{"error": "..."}` instead. The core then records the call as failed
 and keeps the state that it had before.
 
-`golem_view`, `golem_migrate` and `golem_query` are optional.
+`golem_view`, `golem_migrate` and `golem_query` are optional. `golem_reads` is
+needed for a version that the core builds from the plugin repo (step 4); the
+`plugin!` macro always exports it.
 
 ## Shared content
 

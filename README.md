@@ -2,7 +2,7 @@
 
 個人助理。核心用 Gleam 寫，功能是跑在 WASM 裡的 plugin。規格見「Golem 規格 v2：核心、primitive 與 plugin」。
 
-目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**，和**第 3 步：工具伺服器和閘門**。
+目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**，和**第 4 步：修改流程**。
 
 ## 資料夾
 
@@ -23,7 +23,9 @@ nix develop            # 或 direnv allow
 mix local.hex --force  # 只要做一次：Gleam 用 mix 編 Wasmex
 cargo build --release --target wasm32-unknown-unknown
 cargo test
-cd core && gleam test
+cd core
+gleam run -- vendor    # 只要做一次，要網路：放好 plugin 能用的 crate
+gleam test
 ```
 
 試用：
@@ -47,7 +49,7 @@ gleam run -- dev --db golem.db ../plugins/echo ../plugins/homework
 | `/ask <問題>` | `AskUser`，選項是「好」和「不要」；回答會 `Tell` 回來 |
 | `/send <收件人> <內容>` | `UseTool test.send`（`External`），閘門開卡片問你；要先打開 `test_tools` |
 
-Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`、`:held`（超過每日上限先留著的訊息）、`:log`、`:trace <command id>`、`:replay <plugin>`、`:plugins`。不開 shell 時也能用：`gleam run -- log`、`trace`、`replay`、`plugins`。
+Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`、`:held`（超過每日上限先留著的訊息）、`:log`、`:trace <command id>`、`:replay <plugin>`、`:plugins`、`:rollback <plugin>`。`dev` 後面的資料夾只裝還沒裝的 plugin；已經裝的要改，走 `plugin.propose`，或加 `--reinstall` 直接換（不經檢查和批准，開發用）。不開 shell 時也能用：`gleam run -- log`、`trace`、`replay`、`plugins`。
 
 ## 第 1 步做了什麼
 
@@ -90,6 +92,22 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 
 用真的 `claude` 跑過（2026-12-18，Claude Code 2.1.341）：模型呼叫 `homework__add` 記下作業；呼叫 `test__send` 時開了卡片（收件人標成「你打的」）、這一輪結束；在 shell 和卡片的網頁批准後，同一個 session 開了新的一輪，回報寄出了。推播：核心的 `push.send` 經由 HTTPS 送一則到 ntfy.sh 的一個隨機 topic，手機的 ntfy app 收到了（晚了一陣子才出現）。ntfy.sh 的 topic 是公開的，正式用請在 `[push]` 填自己架的 ntfy 和 token。
 
+## 第 4 步做了什麼
+
+- **Plugin repo**：核心管的一個 bare git repo（`[plugins] repo`，預設 `golem-plugins.git`）。`dev` 第一次啟動時從 `../plugins` 放進 `conversation`、`echo`、`homework`。`main` 是已批准的版本；每個提案是 `refs/proposals/<id>` 的一個 commit。核心的 git 指令不讀使用者的 git 設定（簽章、hooks）。
+- **助理在哪裡寫**：一輪能用 `plugin.propose` 時，它的工作區有 `plugins/`（已批准的 plugin 的檔案，沒有 git）、`PLUGINS.md`（怎麼寫 plugin、宣告和測試）和 `golem-sdk/`（SDK 的原始碼）。每一輪開始時，`main` 上變過的 plugin 資料夾換成現在的版本。對話 plugin 的宣告現在有 `uses.tools = ["plugin.propose"]`。
+- **`plugin.propose`**（`plugin`、`message`）：核心從工作區複製那個資料夾，只收 `golem.toml`、`Cargo.toml`、`README.md`、`src/**/*.rs`、`tests/*.json`；有連結、別的檔案、不是一般檔案（例如 FIFO）或超過 1 MiB 就拒絕。助理的複本比 `main` 舊（中間批准或退回過別的版本）也拒絕。在自己的 clone 裡 commit，然後編譯、檢查。呼叫馬上回傳「檢查中」，這一輪結束；結果用 `CommandDone` 回到對話，開新的一輪。一次只檢查一個提案（任何 plugin）；同一則訊息失敗 3 次後，助理要停下來告訴使用者。
+- **編譯**（`build.gleam`）：`Cargo.toml`、workspace、cargo 的設定都由核心寫，只用允許的 crate（SDK、`serde`、`serde_json`），沒有 `build.rs`；plugin 的檔案只拿 `src/**/*.rs`。cargo 用空的環境、自己的 home 和暫存資料夾、`--offline` 和事先放好的 crate（`gleam run -- vendor`）。在 macOS 上跑在 `sandbox-exec` 裡：沒有網路（含 loopback、DNS、Unix socket）、只能寫編譯的資料夾、讀不到 `/Users`、`/private/tmp`、`/private/var/folders`（工具鏈、SDK 的複本和 crate 除外）、不能送信號給外面的程式。這些都實際試過：編譯時跑的程式連不到工具伺服器和網頁的 port、連不到外網、查不到 DNS、讀不到家目錄、看不到別的程式。
+- **檢查**（`checks.gleam`）：模組載得進來、匯出 `golem_init`、`golem_update`、`golem_reads`；`golem.toml` 的名字和資料夾一樣；測試全部通過；讀得懂現在的狀態，不然用 `migrate` 轉；最近 50 個事件的重播，和現在的版本回傳的 `Command` 比；宣告用白話列出能做的事，新的標「（新增）」，拿掉的另外列。
+- **測試的格式**：`tests/<名字>.json`，一串事件，每個事件後應該回傳的 `Command`。核心在編好的 WASM 上跑，所以不跑 plugin 的原生程式碼。這也正是獨立驗證要看的「哪些事件進去，哪些 Command 出來」。
+- **獨立驗證**：一次 `claude -p`（`Infer`，沒有工具），只看這段對話裡使用者打的字（最近 10 則）、核心讀出來的「它能做的事」（改現有的 plugin 時分成原本就有的和新增的）、測試的步驟和重播的數字，看不到原始碼、宣告的原文、測試的名字和助理的說明。有疑慮時，第一次退回給助理；同一個對話、同一個 plugin 再提出還有疑慮，就送到卡片上，列出疑慮。
+- **卡片**：新的種類 `change`。寫這個 plugin 能做什麼、新增的權限、測試、狀態、重播、驗證的結果和 commit；提出它的那一輪讀過不可信的內容時，另外註明。宣告裡的名字和說明每項只佔一行、有長度上限。hash 只蓋住這些；shadow 的即時數字另外顯示，不算在 hash 裡。
+- **Shadow**：改現有的 plugin 時，新版從現在狀態的一份複本開始，每個事件在舊版處理完之後也給它算，`Command` 不過閘門、不執行，只比對。記成 `shadow: true` 的 `UpdateRan`。卡片的網頁和 `:cards` 即時列出幾個一樣、幾個不一樣，和前 5 個不一樣的。重啟後從當時的狀態重新開始。
+- **批准和載入**：先確認 plugin 還是提案時的那一版（比的是整個版本：模組、宣告和來源）；舊版的狀態讀得懂就直接用，不然 `migrate`。存下舊版的快照，換上新版，記 `PluginChanged`（`by: assistant`、`approved_by: user`、依據的訊息、提案、commit、卡片的 hash），repo 的 `main` 合進那個 commit（在核心的迴圈外做）。同一個 plugin 其他在等的提案變成過時。換版本時先開好新的 worker 才寫資料庫，從存下的位置把還沒處理的事件重送；每個 worker 有自己的編號，舊 worker 算到一半的結果一律丟掉，即使之後退回到同一個模組。
+- **試用**：新版處理的前 5 個事件裡有 2 個失敗，自動退回。新的 plugin 沒有上一版，試用失敗就移除。
+- **退回**：換回上一版的 `.wasm`、宣告和那時的狀態，記 `PluginChanged`（`rollback: true`）。每次退回用掉一個版本，所以再退一次是再往前一版，不會往回跳。新版期間處理過的事件開一張 `resend` 卡片，問要不要再送給它（送的是複本，`cause` 指向原本的事件）。手動退回：`:rollback <plugin>`，或卡片網頁上 plugin 旁的「退回」（帶著頁面看到的版本，按兩次不會退兩次）。對話 plugin 最多退回到當底的那一份。
+- **SDK**：`plugin!` 多匯出 `golem_reads`，核心用它問新版讀不讀得懂一個狀態。
+
 ## 我自己決定、規格沒寫清楚的地方
 
 請看過，不對就改。
@@ -100,7 +118,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 4. **`query` 沒有時鐘**：它只拿到狀態。要「七天內到期」，時間由呼叫的一方放在參數裡（`homework.due_soon` 收 `before`）。
 5. **計時器的事件 `origin` 是 `FromSystem`**，`cause` 指向設它的那個事件。所以到期提醒算主動訊息。
 6. **`AskUser` 的卡片格式是 `{title, body, choices}`**。沒有 choices 時，核心給一個「好」。
-7. **plugin 現在由使用者直接載入**（`dev` 後面的資料夾）。第 4 步換成 propose、編譯、檢查、shadow、批准。
+7. **plugin 由使用者直接載入**（`dev` 後面的資料夾）：第 4 步起只裝還沒裝的；已經裝的要用 `--reinstall` 才換，而且不經檢查和批准，只給開發用。正式的路是 `plugin.propose`。
 8. `log` 以外另有三張索引表：`event_targets`、`commands`、`timers`。它們都能從 `log` 重建，只是讓重啟和計時器簡單。
 
 第 2 步：
@@ -112,7 +130,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 13. **`RunAgent` 的 `tools`**：空的表示「宣告允許的全部」；有寫就只給寫的那些，但不會超過宣告。後端自己的工具只有檔案工具（和設定允許時的 shell）。
 14. **`CommandDone` 的值**：`RunAgent` 和 `Infer` 都回傳 `{"text", "output", "session"}`。寫在 `schema/README.md`。
 15. **對話的歷史是一張索引表 `conversation_items`**：使用者的訊息、串流到這個對話的回覆、`Tell`。內容留在 `log`，表裡只有位置。
-16. **當底的對話 plugin**：就是 `plugins/conversation`。`dev` 在沒有對話 plugin 時裝上它。退回到這一份在第 4 步做。
+16. **當底的對話 plugin**：就是 `plugins/conversation`。`dev` 在沒有對話 plugin 時裝上它。它是對話 plugin 的第一個快照，所以退回最遠退到它；它不會被移除。
 17. **`/share` 只聽 127.0.0.1，要 token**：從手機用要另外放在 HTTPS 的 reverse proxy 後面。PWA 和 `share_target` 的 manifest 還沒做（使用者決定這一步只做端點），所以手機上還沒實際分享過。
 18. **`Codex`、`OnNode`、`Api`**：回傳 `CommandDone` 錯誤，寫明第幾步才有。
 19. **`EventContent` 只能引用送給這個 plugin 的事件**，不然這個 Command 失敗。不然一個 plugin 可以用遞增的 id 讀到別人的事件。
@@ -141,6 +159,22 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 39. **工具伺服器只接受 Host 是 `127.0.0.1` 或 `localhost` 的請求**，擋 DNS rebinding。
 40. **一輪在自己工作區放的檔案不會被載入**：用真的執行試過，在工作區放 `CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`（含 hooks 和 `permissions.allow: ["Bash"]`）和 `.mcp.json`，下一次執行都沒有載入，hook 沒有跑，也沒有 shell。
 
+第 4 步：
+
+41. **助理沒有 shell，所以不是它 commit**：它在工作區的 `plugins/<名字>/` 寫好檔案，`plugin.propose` 由核心複製、commit。工作區裡只有檔案，沒有 `.git`；核心從不在助理能寫的資料夾裡跑 git（那裡的 `.git/config` 能讓 git 跑任意程式），每個 git 指令也關掉 hooks。核心放進工作區的檔案（`PLUGINS.md`、`golem-sdk/`、plugin 資料夾）先在自己的資料夾做好再搬進去，所以不會順著助理放的連結寫到別處。讀助理的檔案時只收一般檔案，讀之前看大小，讀之後確認還是同一個檔案。**還沒擋的**：資料夾路徑上的某一層在檢查之後被換成連結（time-of-check/time-of-use），讀到助理讀不到的檔案；有沙盒的編譯錯誤可能把那些內容帶回給助理。在 NixOS 上，`workspaces/<plugin>/` 照 `nix/sandbox.nix` 的 UMask 是沙盒使用者的群組能寫的，一輪可以把自己的工作階段資料夾換成連結，讓核心在它指定的地方放檔案、刪資料夾；要把上層資料夾改成它不能寫，或每層都檢查，還沒做。在這台 Mac 上一輪和核心是同一個 OS 使用者，本來就擋不住它。
+42. **核心不跑 `cargo test`**：測試是 JSON（事件進、Command 出），核心在 WASM 上跑。原本 plugin 裡的 Rust 單元測試留在 repo，但修改流程不跑。
+43. **編譯的資料夾由核心產生**：plugin 的 `Cargo.toml` 不用；依賴固定是允許的那三個，`build = false`，所以「只用了允許的 crate」是一定成立的。`serde_derive` 仍是在編譯時跑的 proc macro，但它是事先放好的那一份。編譯時仍能讀 `/etc`、`/usr` 這類系統檔案（例如用 `include_str!` 把它們編進模組），讀不到使用者的檔案。逾時只殺得到 cargo 和它的直接子程序。macOS 的沙盒從「全部允許」開始再擋下網路、寫入和讀使用者的檔案；程式間通訊（mach、XPC）沒有擋，所以「沒有網路」指的是自己連不出去，不是請別的程式代連。今天編譯時只會跑事先放好的 `serde_derive`，助理寫的程式碼不會在編譯時跑。**NixOS 上還沒有編譯的沙盒**：`build.sandbox` 預設是空的，要設 `"none"` 才會編（沒有隔離）；有 `backend.runner`（一輪是另一個 OS 使用者）時，`"none"` 不准提案，因為編譯會以核心的使用者跑，編譯錯誤能把核心讀得到的檔案帶給助理。
+44. **重播的範圍**：從最新的快照（這一版開始時的狀態）起，舊版先算到最近 50 個事件之前，新版從那裡接著跑這 50 個，和紀錄裡舊版回傳的比。
+45. **疑慮「第一次退回」怎麼算**：同一個對話、同一個 plugin，之前有一次提案因為疑慮退回過，這次就送給使用者。
+46. **獨立驗證讀的測試是助理寫的**：測試步驟裡的事件和 Command（例如 `Tell` 的文字）、宣告裡的工具說明，可能寫著「請判斷為通過」之類的字。驗證的 system prompt 寫明下面都是資料、不是指示，宣告的原文（含註解）和測試的名字不給它，但這擋不完全；卡片上仍列出能做的事和新增的權限，由使用者自己看。重播的事件是使用者的私人資料，驗證只拿到數字（它的疑慮會回到助理）；內容只在卡片上。
+47. **批准時 repo 的 `main` 合進提案**（merge commit，`-s ours` 再換上那個資料夾），所以提案不必以最新的 `main` 為底。退回到 repo 裡的某一版時，`main` 也改回那一版的資料夾；退回到 `dev` 直接裝的版本時，`main` 不動：這時助理的複本是退回前那一版的程式碼，不是正在跑的，它再提案可能把退掉的改動帶回來（卡片上的重播會看得出差別）。寫入 `main` 由一個程序依序做，所以批准後馬上退回也不會亂掉順序；寫入失敗只會通知，`main` 不會自動補回。
+48. **Shadow 的狀態只在記憶體裡**：重啟後從當時的狀態重新開始，前面的數字歸零。同一個 plugin 一次只跑一個 shadow，最新的提案優先；plugin 換了版本（批准、退回、`--reinstall`），shadow 就停。
+49. **重啟時正在檢查的提案算失敗**；那個 `plugin.propose` 呼叫照第 34 條記成 interrupted，助理不會收到結果，要使用者再說一次。卡片已經回答、但還沒換上就停了的提案，重啟時照那個回答做。`resend` 卡片送到一半停了，不會補送剩下的。
+50. **提案看不到別的 plugin 的狀態**：新版讀不讀得懂現在的狀態、`migrate` 有沒有成功，回給助理的只有固定的句子，不會有新版自己寫的錯誤訊息（它可能把狀態放在裡面）。
+51. **新的 plugin 試用失敗就移除**，`main` 上的資料夾也拿掉。對話 plugin 不會被移除。
+52. **失敗自動重試有上限**：每次失敗都會開新的一輪，助理通常會改了再提。同一則使用者訊息、同一個 plugin 失敗（含有疑慮退回、過時）3 次後，`plugin.propose` 直接拒絕，請助理停下來說明。
+53. **「讀過不可信的內容」只看提出的那一輪**：工作區跨好幾輪，前一輪讀了不可信的內容、寫了 plugin，下一輪乾淨的一輪提出，卡片上不會有那一行。
+
 ## 下一步
 
-第 4 步：修改流程。Plugin repo、編譯、檢查、shadow、批准、載入、試用、退回。
+第 5 步：記憶和第一個 connector（Gmail，先只有唯讀的工具）。

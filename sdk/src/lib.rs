@@ -412,6 +412,11 @@ macro_rules! __golem_base {
         pub extern "C" fn golem_update(ptr: u32, len: u32) -> u64 {
             $crate::abi::update::<$state>(ptr, len, $update)
         }
+
+        #[no_mangle]
+        pub extern "C" fn golem_reads(ptr: u32, len: u32) -> u64 {
+            $crate::abi::reads::<$state>(ptr, len)
+        }
     };
 }
 

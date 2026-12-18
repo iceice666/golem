@@ -204,3 +204,24 @@ pub fn replay(store: Store, name: String) -> Result(Replay, String) {
     different: list.reverse(different),
   ))
 }
+
+/// The commands that `plugin` returned for `event`, as the log has them.
+/// Shadow runs do not count.
+pub fn logged_commands(
+  store: Store,
+  event: Int,
+  plugin: String,
+) -> List(Value) {
+  store.records_about_event(store, event)
+  |> list.filter(fn(r) {
+    r.kind == "UpdateRan"
+    && r.plugin == Some(plugin)
+    && !string.contains(r.data, "\"shadow\":true")
+  })
+  |> list.first
+  |> result.try(fn(r) {
+    json.parse(r.data, logged_decoder()) |> result.replace_error(Nil)
+  })
+  |> result.map(fn(logged) { logged.commands })
+  |> result.unwrap([])
+}

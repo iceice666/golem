@@ -1,16 +1,22 @@
 //// Golem command line.
 ////
-////     gleam run -- dev [--db PATH] [--config PATH] [PLUGIN_DIR ...]
+////     gleam run -- dev [--db PATH] [--config PATH] [--reinstall] [PLUGIN_DIR ...]
+////     gleam run -- vendor [--config PATH]
 ////     gleam run -- log [--db PATH] [--after SEQ]
 ////     gleam run -- trace [--db PATH] COMMAND_ID
 ////     gleam run -- replay [--db PATH] PLUGIN
 ////     gleam run -- plugins [--db PATH]
 ////
-//// `dev` installs the plugins in the given folders, starts the core, and reads
-//// lines from standard input as messages in the main conversation. If no
-//// conversation plugin is installed, it installs the base copy from
-//// `../plugins/conversation`. With `[http]` in the config, it also serves
-//// `POST /share`.
+//// `dev` installs the plugins in the given folders that are not installed yet
+//// (with `--reinstall`, those that are too: by the user's own hand, with no
+//// checks), starts the core, and reads lines from standard input as messages
+//// in the main conversation. If no conversation plugin is installed, it
+//// installs the base copy from `../plugins/conversation`. It makes the plugin
+//// repo if it is missing, from `../plugins`. With `[http]` in the config, it
+//// also serves `POST /share` and the cards page.
+////
+//// `vendor` puts the crates that plugins may use in `build.vendor`. It uses
+//// the network, once.
 
 import argv
 import gleam/erlang/process
@@ -21,12 +27,14 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import golem/build
 import golem/cards
 import golem/config
 import golem/core
 import golem/http
 import golem/manifest
 import golem/primitive
+import golem/repo
 import golem/store
 import golem/trace
 import simplifile
@@ -35,7 +43,14 @@ pub fn main() -> Nil {
   let #(db, config_path, args) =
     flags(argv.load().arguments, "golem.db", "", [])
   let result = case args {
-    ["dev", ..dirs] -> dev(db, config_path, dirs)
+    ["dev", "--reinstall", ..dirs] -> dev(db, config_path, dirs, True)
+    ["dev", ..dirs] -> dev(db, config_path, dirs, False)
+    ["vendor"] -> {
+      use settings <- result.try(load_config(config_path))
+      use dir <- result.try(build.vendor(settings.build))
+      io.println("vendored the allowed crates in " <> dir)
+      Ok(Nil)
+    }
     ["log"] -> log(db, 0)
     ["log", "--after", seq] -> log(db, int.parse(seq) |> result.unwrap(0))
     ["trace", id] ->
@@ -52,7 +67,8 @@ pub fn main() -> Nil {
 
 const usage =
   "usage:
-  gleam run -- dev [--db PATH] [--config PATH] [PLUGIN_DIR ...]
+  gleam run -- dev [--db PATH] [--config PATH] [--reinstall] [PLUGIN_DIR ...]
+  gleam run -- vendor [--config PATH]
   gleam run -- log [--db PATH] [--after SEQ]
   gleam run -- trace [--db PATH] COMMAND_ID
   gleam run -- replay [--db PATH] PLUGIN
@@ -145,16 +161,29 @@ pub fn read_plugin(dir: String) -> Result(#(String, BitArray), String) {
   Ok(#(text, bytes))
 }
 
+fn load_config(path: String) -> Result(config.Config, String) {
+  case path {
+    "" -> Ok(config.default())
+    path -> config.load(path)
+  }
+}
+
+/// The plugins that start the plugin repo.
+const seeds = ["conversation", "echo", "homework"]
+
 fn dev(
   db: String,
   config_path: String,
   dirs: List(String),
+  reinstall: Bool,
 ) -> Result(Nil, String) {
-  use settings <- result.try(case config_path {
-    "" -> Ok(config.default())
-    path -> config.load(path)
-  })
+  use settings <- result.try(load_config(config_path))
   io.println(config.describe(settings))
+  use _ <- result.try(repo.init(
+    settings.repo,
+    list.map(seeds, fn(name) { #(name, "../plugins/" <> name) }),
+    settings.build.dir,
+  ))
   use c <- result.try(core.start_with(db, settings))
   io.println("tool server on 127.0.0.1:" <> int.to_string(core.tool_port(c)))
   // Only the process that makes a Subject can receive on it, so the printer
@@ -167,9 +196,27 @@ fn dev(
   use _ <- result.try(
     list.try_each(dirs, fn(dir) {
       use #(text, bytes) <- result.try(read_plugin(dir))
-      use version <- result.try(core.install(c, text, bytes, "local:" <> dir))
-      io.println("loaded " <> dir <> " as " <> version)
-      Ok(Nil)
+      use m <- result.try(manifest.parse(text))
+      let installed = list.any(core.versions(c), fn(pair) { pair.0 == m.name })
+      case installed && !reinstall {
+        True -> {
+          io.println(
+            m.name
+            <> " is installed; changes go through plugin.propose (or use --reinstall)",
+          )
+          Ok(Nil)
+        }
+        False -> {
+          use version <- result.try(core.install(
+            c,
+            text,
+            bytes,
+            "local:" <> dir,
+          ))
+          io.println("loaded " <> dir <> " as " <> version)
+          Ok(Nil)
+        }
+      }
     }),
   )
   let has_conversation =
@@ -195,7 +242,7 @@ fn dev(
     None -> Ok(Nil)
   })
   io.println(
-    "Type a message for the main conversation. Commands: :cards, :answer ID CHOICE, :held, :log, :trace ID, :replay PLUGIN, :plugins, :quit",
+    "Type a message for the main conversation. Commands: :cards, :answer ID CHOICE, :held, :log, :trace ID, :replay PLUGIN, :plugins, :rollback PLUGIN, :quit",
   )
   repl(c, db)
   core.stop(c)
@@ -226,6 +273,8 @@ fn print_notices(notices: process.Subject(core.Notice)) -> Nil {
         "? " <> cards.to_text(card, hash) <> "\n  answer with :answer ID CHOICE",
       )
     core.PushFailed(reason:) -> io.println("! push failed: " <> reason)
+    core.PluginNote(plugin:, text:) ->
+      io.println("* " <> plugin <> ": " <> text)
     core.Streamed(text:, ..) -> io.print(text)
     core.RunFinished(command:, conversation:, result:) ->
       case conversation, result {
@@ -263,11 +312,16 @@ fn repl(c: core.Core, db: String) -> Nil {
               Nil
             }
             ":cards" -> {
+              let live = core.live(c)
               case core.open_cards(c) {
                 [] -> io.println("no cards wait for you")
                 open ->
                   list.each(open, fn(pair) {
                     io.println("? " <> cards.to_text(pair.0, pair.1))
+                    case list.key_find(live, { pair.0 }.id) {
+                      Ok(text) -> io.println("  " <> text)
+                      Error(Nil) -> Nil
+                    }
                   })
               }
             }
@@ -291,6 +345,11 @@ fn repl(c: core.Core, db: String) -> Nil {
                 Error(e) -> io.println("! " <> e)
               }
             }
+            ":rollback " <> name ->
+              case core.roll_back(c, string.trim(name), "") {
+                Ok(version) -> io.println("rolled back to " <> version)
+                Error(e) -> io.println("! " <> e)
+              }
             ":plugins" -> {
               let _ = with_store(db, fn(s) { Ok(list_plugins(s)) })
               Nil

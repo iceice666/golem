@@ -31,6 +31,19 @@
 ////     [gate]
 ////     proactive_per_day = 10       # FromSystem Tells shown per day
 ////
+////     [plugins]
+////     repo = "golem-plugins.git"   # the plugin repo (bare); made if missing
+////
+////     [build]                      # building plugins from the plugin repo
+////     cargo = "cargo"
+////     rustup_home = "~/.rustup"    # default: $HOME/.rustup
+////     toolchain = "stable"         # needs the wasm32-unknown-unknown target
+////     vendor = "golem-vendor"      # the allowed crates; `gleam run -- vendor`
+////     dir = "golem-build"          # one folder per build, deleted after
+////     sdk = "../sdk"               # the SDK in the core repo
+////     sandbox = "sandbox-exec"     # macOS default; "none" has no isolation
+////     timeout_s = 300
+////
 ////     [dev]
 ////     test_tools = false           # turn on test.read/test.write/test.send
 
@@ -51,6 +64,21 @@ pub type Config {
     push: Option(Push),
     proactive_per_day: Int,
     test_tools: Bool,
+    repo: String,
+    build: Build,
+  )
+}
+
+pub type Build {
+  Build(
+    cargo: String,
+    rustup_home: String,
+    toolchain: String,
+    vendor: String,
+    dir: String,
+    sdk: String,
+    sandbox: String,
+    timeout_ms: Int,
   )
 }
 
@@ -96,8 +124,29 @@ pub fn default() -> Config {
     push: None,
     proactive_per_day: 10,
     test_tools: False,
+    repo: "golem-plugins.git",
+    build: default_build(),
   )
 }
+
+fn default_build() -> Build {
+  Build(
+    cargo: "cargo",
+    rustup_home: home() <> "/.rustup",
+    toolchain: "stable",
+    vendor: "golem-vendor",
+    dir: "golem-build",
+    sdk: "../sdk",
+    sandbox: case simplifile.is_file("/usr/bin/sandbox-exec") {
+      Ok(True) -> "sandbox-exec"
+      _ -> ""
+    },
+    timeout_ms: 300_000,
+  )
+}
+
+@external(erlang, "golem_config_ffi", "home")
+fn home() -> String
 
 pub fn load(path: String) -> Result(Config, String) {
   use text <- result.try(
@@ -193,7 +242,28 @@ pub fn parse(text: String) -> Result(Config, String) {
     Error(tom.NotFound(_)) -> Ok(False)
     Error(e) -> Error(bad(["dev", "test_tools"], e))
   })
+  let b = default_build()
+  use repo <- result.try(string(["plugins", "repo"], "golem-plugins.git"))
+  use cargo <- result.try(string(["build", "cargo"], b.cargo))
+  use rustup_home <- result.try(string(["build", "rustup_home"], b.rustup_home))
+  use toolchain <- result.try(string(["build", "toolchain"], b.toolchain))
+  use vendor <- result.try(string(["build", "vendor"], b.vendor))
+  use dir <- result.try(string(["build", "dir"], b.dir))
+  use sdk <- result.try(string(["build", "sdk"], b.sdk))
+  use sandbox <- result.try(string(["build", "sandbox"], b.sandbox))
+  use build_s <- result.try(integer(["build", "timeout_s"], 300))
   Ok(Config(
+    repo:,
+    build: Build(
+      cargo:,
+      rustup_home:,
+      toolchain:,
+      vendor:,
+      dir:,
+      sdk:,
+      sandbox:,
+      timeout_ms: build_s * 1000,
+    ),
     tools: ToolServer(port: tool_port, call_timeout_ms: call_s * 1000),
     push:,
     proactive_per_day:,

@@ -6,7 +6,8 @@ events = ["UserMessage"]
 topics = []
 
 [uses]
-tools = []
+# 寫好 plugin 後提出修改；要使用者批准才會換上。
+tools = ["plugin.propose"]
 agent = true
 ask = false
 infer = false

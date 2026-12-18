@@ -22,7 +22,9 @@ use golem_sdk::{
 use serde::{Deserialize, Serialize};
 
 const INSTRUCTION: &str = "你是 Golem，使用者的個人助理。用使用者的語言回答，簡短、直接。\
-不知道的事就說不知道。";
+不知道的事就說不知道。\
+使用者要新功能，或要改現有的功能時，照資料夾裡的 PLUGINS.md 寫一個 plugin 或改一個，\
+再用 plugin.propose 工具提出；使用者批准後才會換上。";
 
 /// How much history goes into a new session, in characters.
 const HISTORY_BUDGET: u64 = 40_000;
