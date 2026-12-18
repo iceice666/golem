@@ -88,7 +88,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 - **`Tell` 和 `Query` 的結果帶著 plugin 的標記**：plugin 用了會打開標記的工具、或收 feed，它的通知和查詢結果就帶那個標記。
 - **測試用的核心工具**：`test.read`（ReadOnly，打開「私人」和「不可信」）、`test.write`（Reversible）、`test.send`（External）。標記和效果寫在核心裡；只有設定 `[dev] test_tools = true` 時能用，其他時候閘門第 1 條就拒絕。
 
-用真的 `claude` 跑過（2026-12-18，Claude Code 2.1.341）：模型呼叫 `homework__add` 記下作業；呼叫 `test__send` 時開了卡片（收件人標成「你打的」）、這一輪結束；在 shell 批准後，同一個 session 開了新的一輪，回報寄出了。推播只用假的 ntfy 測過。
+用真的 `claude` 跑過（2026-12-18，Claude Code 2.1.341）：模型呼叫 `homework__add` 記下作業；呼叫 `test__send` 時開了卡片（收件人標成「你打的」）、這一輪結束；在 shell 和卡片的網頁批准後，同一個 session 開了新的一輪，回報寄出了。推播：核心的 `push.send` 經由 HTTPS 送一則到 ntfy.sh 的一個隨機 topic，手機的 ntfy app 收到了（晚了一陣子才出現）。ntfy.sh 的 topic 是公開的，正式用請在 `[push]` 填自己架的 ntfy 和 token。
 
 ## 我自己決定、規格沒寫清楚的地方
 
