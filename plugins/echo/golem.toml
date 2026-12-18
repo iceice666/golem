@@ -6,9 +6,10 @@ events = ["UserMessage", "TimerFired", "CommandDone"]
 topics = []
 
 [uses]
-tools = []
+# test.send 只有在核心設定 [dev] test_tools = true 時才存在。
+tools = ["test.send"]
 agent = false
-ask = false
+ask = true
 infer = true
 timers = true
 tell = true

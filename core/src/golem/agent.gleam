@@ -139,13 +139,16 @@ pub fn run_agent(
   prompt: String,
   output: Option(Value),
   session: claude.Session,
+  tools: claude.ToolServer,
   workspace: String,
   on_progress: fn(Progress) -> Nil,
 ) -> Result(claude.Final, String) {
   use prompt_path <- result.try(prompt_file(backend))
+  let backend =
+    config.Backend(..backend, env: list.append(backend.env, claude.agent_env))
   run(
     backend,
-    claude.agent_args(backend, system, output, session),
+    claude.agent_args(backend, system, output, session, tools),
     prompt,
     backend.workspaces <> "/" <> workspace,
     prompt_path,

@@ -1,5 +1,17 @@
-//// The HTTP endpoint for sharing from the phone. Only `POST /share` for now;
-//// the web interface and its PWA manifest (with `share_target`) come later.
+//// The user's HTTP endpoints: `POST /share` for sharing from the phone, and
+//// a minimal cards page. The PWA manifest (with `share_target`) comes later.
+////
+//// | Route          | What it does                                         |
+//// |----------------|------------------------------------------------------|
+//// | `GET /`        | the cards that wait, and held messages; or log in     |
+//// | `POST /login`  | form `token`; sets an HttpOnly, SameSite=Strict cookie |
+//// | `POST /answer` | form `card`, `choice`, `hash`; answers one card       |
+//// | `POST /seen`   | the held messages were read; they are no longer held  |
+//// | `POST /share`  | see below                                            |
+////
+//// The page has no script, escapes every text, and sends a CSP that loads
+//// nothing from anywhere. A POST with an `Origin` from another site is
+//// refused.
 ////
 //// The body is `application/x-www-form-urlencoded`, with the fields of the Web
 //// Share Target API plus one of Golem's own:
@@ -30,6 +42,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import golem/cards
 import golem/config
 import golem/core
 import golem/primitive
@@ -63,7 +76,145 @@ pub fn handle(
   case req.method, request.path_segments(req) {
     http.Post, ["share"] -> share(c, token, req)
     _, ["share"] -> answer(405, "use POST")
+    _, _ ->
+      case same_site(req) {
+        False -> html(403, cards.login_page(Some("請從 Golem 自己的頁面送出")))
+        True -> page_route(c, token, req)
+      }
+  }
+}
+
+fn page_route(
+  c: core.Core,
+  token: String,
+  req: Request(BitArray),
+) -> Response(String) {
+  let form = form_of(req)
+  case req.method, request.path_segments(req) {
+    http.Get, [] ->
+      case logged_in(req, token) {
+        False -> html(200, cards.login_page(None))
+        True -> cards_page(c, None, 200)
+      }
+    http.Post, ["login"] ->
+      case same_token(field(form, "token"), token) {
+        False -> html(401, cards.login_page(Some("token 不對")))
+        True ->
+          response.new(303)
+          |> response.set_header("location", "/")
+          |> response.set_header(
+            "set-cookie",
+            cookie_name
+              <> "="
+              <> cookie_value(token)
+              <> "; HttpOnly; SameSite=Strict; Path=/",
+          )
+          |> response.set_body("")
+      }
+    http.Post, ["answer"] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True ->
+          case
+            core.answer(
+              c,
+              field(form, "card"),
+              field(form, "choice"),
+              field(form, "hash"),
+            )
+          {
+            Ok(Nil) ->
+              response.new(303)
+              |> response.set_header("location", "/")
+              |> response.set_body("")
+            Error(e) -> cards_page(c, Some(e), 409)
+          }
+      }
+    http.Post, ["seen"] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True -> {
+          // Only those the page showed: one that came later stays held.
+          form
+          |> list.filter(fn(pair) { pair.0 == "seen" })
+          |> list.map(fn(pair) { pair.1 })
+          |> core.seen(c, _)
+          response.new(303)
+          |> response.set_header("location", "/")
+          |> response.set_body("")
+        }
+      }
     _, _ -> answer(404, "not found")
+  }
+}
+
+const cookie_name = "golem_token"
+
+fn cards_page(
+  c: core.Core,
+  error: Option(String),
+  status: Int,
+) -> Response(String) {
+  // Looking at the page does not clear the held messages: a reload or a
+  // prefetch would lose them. The user clears them with POST /seen.
+  html(status, cards.page(core.open_cards(c), core.held(c), error))
+}
+
+fn html(status: Int, body: String) -> Response(String) {
+  response.new(status)
+  |> response.set_header("content-type", "text/html; charset=utf-8")
+  |> response.set_header(
+    "content-security-policy",
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  )
+  |> response.set_header("cache-control", "no-store")
+  |> response.set_header("referrer-policy", "no-referrer")
+  |> response.set_body(body)
+}
+
+fn form_of(req: Request(BitArray)) -> List(#(String, String)) {
+  bit_array.to_string(req.body)
+  |> result.try(uri.parse_query)
+  |> result.unwrap([])
+}
+
+fn field(form: List(#(String, String)), name: String) -> String {
+  list.key_find(form, name) |> result.unwrap("")
+}
+
+fn same_token(given: String, token: String) -> Bool {
+  given != ""
+  && crypto.secure_compare(
+    bit_array.from_string(given),
+    bit_array.from_string(token),
+  )
+}
+
+/// The cookie holds a hash of the token, not the token: it stays a plain
+/// value whatever the token's characters are.
+fn cookie_value(token: String) -> String {
+  crypto.hash(crypto.Sha256, bit_array.from_string("golem-cookie:" <> token))
+  |> bit_array.base16_encode
+}
+
+fn logged_in(req: Request(BitArray), token: String) -> Bool {
+  request.get_cookies(req)
+  |> list.key_find(cookie_name)
+  |> result.map(same_token(_, cookie_value(token)))
+  |> result.unwrap(False)
+}
+
+/// A request from a page of another site carries its `Origin`. Requests
+/// without one (curl, the share target's first load) pass.
+fn same_site(req: Request(BitArray)) -> Bool {
+  case req.method, request.get_header(req, "origin") {
+    http.Get, _ -> True
+    _, Error(Nil) -> True
+    _, Ok(origin) ->
+      case request.get_header(req, "host") {
+        Ok(host) -> origin == "http://" <> host || origin == "https://" <> host
+        Error(Nil) -> False
+      }
   }
 }
 
@@ -72,10 +223,7 @@ fn share(
   token: String,
   req: Request(BitArray),
 ) -> Response(String) {
-  let form =
-    bit_array.to_string(req.body)
-    |> result.try(uri.parse_query)
-    |> result.unwrap([])
+  let form = form_of(req)
   let given = case request.get_header(req, "authorization") {
     Ok("Bearer " <> t) -> t
     _ -> list.key_find(form, "token") |> result.unwrap("")

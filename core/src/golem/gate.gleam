@@ -23,15 +23,26 @@ pub type RunLabels {
   Run(private: Bool, untrusted: Bool)
 }
 
-pub fn decide(manifest: Manifest, command: Command, run: RunLabels) -> Verdict {
+/// `testing` turns on the core's test tools (`[dev] test_tools`).
+pub fn decide(
+  manifest: Manifest,
+  command: Command,
+  run: RunLabels,
+  testing: Bool,
+) -> Verdict {
   case manifest.allows(manifest, command) {
     Error(reason) -> Verdict(1, Deny(reason))
     Ok(Nil) ->
       case command {
         primitive.UseTool(tool: id, ..) ->
-          case tools.find(id) {
-            Error(Nil) -> Verdict(1, Deny("no core tool named " <> id))
-            Ok(tool) -> tool_rule(tool, run)
+          case tools.find(id), tools.ready(id, testing) {
+            Error(Nil), _ -> Verdict(1, Deny("no core tool named " <> id))
+            Ok(t), Error(Nil) if t.step == 0 ->
+              Verdict(1, Deny(id <> " is a test tool, and test tools are off"))
+            // Not built yet. It is refused here, before the user is asked.
+            Ok(t), Error(Nil) ->
+              Verdict(1, Deny(id <> " comes in step " <> int.to_string(t.step)))
+            _, Ok(tool) -> tool_rule(tool, run)
           }
         _ -> Verdict(4, Allow)
       }

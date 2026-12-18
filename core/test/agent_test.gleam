@@ -30,6 +30,8 @@ fn settings(fake: String) -> config.Config {
   let d = config.default()
   config.Config(
     ..d,
+    tools: config.ToolServer(port: 0, call_timeout_ms: 5000),
+    test_tools: True,
     backend: config.Backend(
       ..d.backend,
       claude: "test/fake_claude.sh",
@@ -152,7 +154,8 @@ pub fn chat_turn_test() {
   // A new session, with the message as input from the user.
   let args = read(env.fake <> "/args-1.txt")
   assert string.contains(args, "--session-id\n")
-  assert string.contains(args, "--safe-mode\n")
+  assert string.contains(args, "--disable-slash-commands\n")
+  assert string.contains(args, "--strict-mcp-config\n")
   assert string.contains(args, "--tools\nRead,Write,Edit,Glob,Grep\n")
   assert !string.contains(args, "Bash")
   let prompt = read(env.fake <> "/prompt-1.txt")
@@ -408,8 +411,15 @@ pub fn step_1_events_still_read_test() {
 
 pub fn agent_args_test() {
   let backend = config.default().backend
-  let args = claude.agent_args(backend, "sys", None, claude.NewSession("abc"))
-  assert list.contains(args, "--safe-mode")
+  let server = claude.ToolServer("http://127.0.0.1:1/mcp/k", "secret")
+  let args =
+    claude.agent_args(backend, "sys", None, claude.NewSession("abc"), server)
+  // --safe-mode would turn off Golem's own MCP server too.
+  assert !list.contains(args, "--safe-mode")
+  assert list.contains(args, "--disable-slash-commands")
+  assert list.contains(args, "--strict-mcp-config")
+  assert list.contains(args, "mcp__golem")
+  assert list.any(args, string.contains(_, "Bearer secret"))
   assert list.contains(args, "acceptEdits")
   assert !list.contains(args, "bypassPermissions")
   let shell =
@@ -418,6 +428,7 @@ pub fn agent_args_test() {
       "sys",
       None,
       claude.Resume("abc"),
+      server,
     )
   assert list.take(shell, 3) == ["sudo", "--", "claude"]
   assert list.contains(shell, "Read,Write,Edit,Glob,Grep,Bash")

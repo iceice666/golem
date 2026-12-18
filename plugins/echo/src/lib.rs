@@ -12,8 +12,12 @@
 //! | `/many`            | return 40 commands, more than the limit of 32         |
 //! | `/infer <text>`    | `Infer` with an output schema `{"answer": string}`    |
 //! | `/peek <event>`    | `Infer` that reads event `<event>` (refused unless it was sent to echo) |
+//! | `/ask <question>`  | `AskUser` with the choices 好 and 不要; the answer is told back |
+//! | `/send <to> <text>`| `UseTool test.send`, an `External` test tool, so the gate asks |
 
-use golem_sdk::{json, plugin, Command, CommandResult, ContextItem, Event, EventBody, Value};
+use golem_sdk::{
+    json, plugin, ActionSource, Command, CommandResult, ContextItem, Event, EventBody, Value,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize)]
@@ -70,6 +74,14 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
             } else if let Some(id) = text.strip_prefix("/peek ") {
                 let id = id.trim().parse().unwrap_or(0);
                 vec![Command::infer(vec![ContextItem::event(id)], None)]
+            } else if let Some(question) = text.strip_prefix("/ask ") {
+                vec![Command::ask_user(question.trim(), "", &["好", "不要"])]
+            } else if let Some(rest) = text.strip_prefix("/send ") {
+                let (to, body) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+                vec![Command::use_tool(
+                    "test.send",
+                    json!({ "to": to, "text": body }),
+                )]
             } else if let Some(before) = text.strip_prefix("/query ") {
                 vec![Command::query(
                     "homework",
@@ -87,6 +99,13 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
         EventBody::TimerFired { name, payload } => {
             let set_at = payload.get("set_at").and_then(Value::as_str).unwrap_or("?");
             let text = format!("計時器「{name}」到了（{set_at} 設的，現在 {}）", event.at);
+            (state, vec![Command::tell_main(text)])
+        }
+        EventBody::UserAction {
+            source: ActionSource::Card { card },
+            value,
+        } => {
+            let text = format!("卡片 {card} 的回答：{}", value.as_str().unwrap_or("?"));
             (state, vec![Command::tell_main(text)])
         }
         EventBody::CommandDone { command, result } => {

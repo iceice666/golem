@@ -11,6 +11,8 @@
 //// The core process is the only writer of the store. Each plugin has its own
 //// process, which handles its events one at a time, in log order.
 
+import gleam/bit_array
+import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Subject}
 import gleam/int
@@ -22,9 +24,11 @@ import gleam/otp/actor
 import gleam/result
 import gleam/set
 import gleam/string
+import gleam/time/calendar
 import gleam/time/duration
 import gleam/time/timestamp
 import golem/agent
+import golem/cards
 import golem/claude
 import golem/config.{type Config}
 import golem/context
@@ -35,9 +39,11 @@ import golem/primitive.{
   type AgentRun, type Command, type Event, type EventBody, type Origin,
   CommandDone, Emitted, FeedItem, FromSystem, TimerFired, UserMessage,
 }
+import golem/push
 import golem/runtime
 import golem/store.{type Store, QueuedCommand}
 import golem/tools
+import golem/toolserver
 import golem/value.{type Value}
 import golem/wasm
 
@@ -48,9 +54,10 @@ import golem/wasm
 pub type Notice {
   Told(command: String, conversation: String, text: String, origin: Origin)
   UpdateFailed(plugin: String, event: Int, reason: String)
-  /// The gate asked the user. Cards come in step 3.
-  Waiting(command: String, plugin: String, summary: String)
-  Uncertain(command: String, plugin: String, summary: String)
+  /// A card waits for the user's answer. `hash` must come back with it.
+  CardWaiting(card: cards.Card, hash: String)
+  /// A push to the phone failed. The card or message is still in Golem.
+  PushFailed(reason: String)
   /// A piece of a reply, while the assistant writes it.
   Streamed(command: String, conversation: String, text: String)
   /// A `RunAgent` or `Infer` ended. `conversation` is where it streamed to.
@@ -101,8 +108,45 @@ pub opaque type Message {
     kind: RunKind,
     result: Result(claude.Final, String),
   )
+  ToolList(
+    key: String,
+    token: String,
+    reply: Subject(Result(List(toolserver.Listed), String)),
+  )
+  ToolCall(
+    key: String,
+    token: String,
+    name: String,
+    args: Value,
+    reply: Subject(Result(Value, String)),
+  )
+  /// A core tool finished. `inline` is the run's call that waits for it;
+  /// `None` sends the result back as a `CommandDone`.
+  ToolRan(
+    queued: store.QueuedCommand,
+    origin: Origin,
+    result: Result(Value, String),
+    inline: Option(#(String, Subject(Result(Value, String)))),
+  )
+  Answer(
+    card: String,
+    choice: String,
+    hash: String,
+    reply: Subject(Result(Nil, String)),
+  )
+  OpenCards(reply: Subject(List(#(cards.Card, String))))
+  ToolPort(reply: Subject(Int))
+  TakeHeld(reply: Subject(List(#(String, String))))
+  PeekHeld(reply: Subject(List(#(String, String, String))))
+  Seen(commands: List(String), reply: Subject(Nil))
   Listen(Subject(Notice))
   Shutdown(reply: Subject(Nil))
+}
+
+/// A tool that a run can call, by its name on the tool server.
+type RunTool {
+  CoreToolOf(tool: tools.CoreTool)
+  PluginToolOf(plugin: String, tool: manifest.Tool)
 }
 
 type RunKind {
@@ -114,6 +158,17 @@ type RunKind {
 /// A `RunAgent` or `Infer` that is going on.
 type Running {
   Running(
+    queued: store.QueuedCommand,
+    origin: Origin,
+    /// The run's address on the tool server, and its token. Empty for Infer.
+    key: String,
+    token: String,
+    tools: Dict(String, RunTool),
+    /// Tool calls so far; the next call's id is `<run>/tool/<calls + 1>`.
+    calls: Int,
+    /// The run labels. They only turn on.
+    private: Bool,
+    untrusted: Bool,
     conversation: Option(String),
     /// The session key (`plugin/name`).
     session: Option(String),
@@ -140,6 +195,13 @@ type State {
     runs: Dict(String, Running),
     /// Runs that wait for their session to be free, oldest first.
     waiting: Dict(String, List(#(store.QueuedCommand, Origin))),
+    /// The port of the tool server.
+    tool_port: Int,
+    /// Tool server addresses (`key`) of the runs that are going on.
+    run_keys: Dict(String, String),
+    /// Calls of plugin tools that wait for a `Reply`, with the plugin that
+    /// got the call: only it may answer.
+    calls: Dict(String, #(String, Subject(Result(Value, String)))),
   )
 }
 
@@ -151,13 +213,20 @@ pub type Core =
 /// Open the store at `path`, load every installed plugin, and recover from
 /// the last run: commands that did not finish, events that were not processed,
 /// and timers.
+/// With the default config, and the tool server on any free port. For
+/// tests and one-off tools.
 pub fn start(path: String) -> Result(Core, String) {
-  start_with(path, config.default())
+  let d = config.default()
+  start_with(
+    path,
+    config.Config(..d, tools: config.ToolServer(..d.tools, port: 0)),
+  )
 }
 
 pub fn start_with(path: String, config: Config) -> Result(Core, String) {
   actor.new_with_initialiser(30_000, fn(self) {
     use store <- result.try(store.open(path))
+    use tool_port <- result.try(start_tool_server(self, config))
     let state =
       State(
         self:,
@@ -168,6 +237,9 @@ pub fn start_with(path: String, config: Config) -> Result(Core, String) {
         config:,
         runs: dict.new(),
         waiting: dict.new(),
+        tool_port:,
+        run_keys: dict.new(),
+        calls: dict.new(),
       )
     use state <- result.try(load_plugins(state))
     let state = recover(state)
@@ -234,6 +306,72 @@ pub fn stop(core: Core) -> Nil {
   process.call(core, 30_000, Shutdown)
 }
 
+/// The port the tool server listens on.
+pub fn tool_port(core: Core) -> Int {
+  process.call(core, 10_000, ToolPort)
+}
+
+/// The cards that wait for the user, each with the hash to answer with.
+pub fn open_cards(core: Core) -> List(#(cards.Card, String)) {
+  process.call(core, 10_000, OpenCards)
+}
+
+/// Answer a card with one of its choices. `hash` is the hash of the card
+/// the user saw; if the card is not that card, the answer is refused.
+pub fn answer(
+  core: Core,
+  card: String,
+  choice: String,
+  hash: String,
+) -> Result(Nil, String) {
+  process.call(core, 10_000, Answer(card, choice, hash, _))
+}
+
+/// Proactive messages held over the daily limit, as `#(conversation, text)`.
+/// The user has seen them now, so they are no longer held.
+pub fn take_held(core: Core) -> List(#(String, String)) {
+  process.call(core, 10_000, TakeHeld)
+}
+
+/// The held messages, which stay held: `#(command, conversation, text)`.
+pub fn held(core: Core) -> List(#(String, String, String)) {
+  process.call(core, 10_000, PeekHeld)
+}
+
+/// The user saw these held messages (by command id); they are no longer held.
+pub fn seen(core: Core, commands: List(String)) -> Nil {
+  process.call(core, 10_000, Seen(commands, _))
+}
+
+/// The tool server's handler sends to the core and waits. It runs in the
+/// server's process, never in the core's.
+fn start_tool_server(self: Subject(Message), config: Config) {
+  toolserver.start(
+    config.tools.port,
+    toolserver.Handler(
+      list: fn(key, token) { ask(self, ToolList(key, token, _), 10_000) },
+      call: fn(key, token, name, args) {
+        ask(
+          self,
+          ToolCall(key, token, name, args, _),
+          config.tools.call_timeout_ms + 5000,
+        )
+      },
+    ),
+  )
+}
+
+fn ask(
+  self: Subject(Message),
+  make: fn(Subject(Result(a, String))) -> Message,
+  timeout: Int,
+) -> Result(a, String) {
+  let reply = process.new_subject()
+  process.send(self, make(reply))
+  process.receive(reply, timeout)
+  |> result.unwrap(Error("no answer from the core in time"))
+}
+
 // ---------------------------------------------------------------- handler
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
@@ -268,6 +406,64 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
 
     RunEnded(queued, origin, kind, result) ->
       actor.continue(run_ended(state, queued, origin, kind, result))
+
+    ToolList(key, token, reply) -> {
+      process.send(
+        reply,
+        find_run(state, key, token)
+          |> result.map(fn(pair) { list_tools({ pair.1 }.tools) }),
+      )
+      actor.continue(state)
+    }
+
+    ToolCall(key, token, name, args, reply) ->
+      actor.continue(tool_call(state, key, token, name, args, reply))
+
+    ToolRan(queued, origin, result, inline) ->
+      actor.continue(tool_ran(state, queued, origin, result, inline))
+
+    Answer(card, choice, hash, reply) -> {
+      let #(state, result) = answer_card(state, card, choice, hash)
+      process.send(reply, result)
+      actor.continue(state)
+    }
+
+    ToolPort(reply) -> {
+      process.send(reply, state.tool_port)
+      actor.continue(state)
+    }
+
+    OpenCards(reply) -> {
+      process.send(
+        reply,
+        store.open_cards(state.store)
+          |> list.filter_map(fn(stored) {
+            cards.from_stored(stored)
+            |> result.map(fn(card) { #(card, stored.hash) })
+          }),
+      )
+      actor.continue(state)
+    }
+
+    PeekHeld(reply) -> {
+      process.send(reply, store.held(state.store))
+      actor.continue(state)
+    }
+
+    Seen(commands, reply) -> {
+      list.each(commands, store.release_one(state.store, _))
+      process.send(reply, Nil)
+      actor.continue(state)
+    }
+
+    TakeHeld(reply) -> {
+      process.send(
+        reply,
+        store.release_held(state.store, "")
+          |> list.map(fn(row) { #(row.1, row.2) }),
+      )
+      actor.continue(state)
+    }
 
     Shutdown(reply) -> {
       // Stop the runs that are going on, and kill their programs.
@@ -416,7 +612,7 @@ fn ingest(
   let to = targets(state, body, target)
   let event = store.add_event(state.store, cause, origin, body, to)
   case body {
-    UserMessage(conversation:, ..) ->
+    UserMessage(conversation:, ..) -> {
       store.add_conversation_item(
         state.store,
         conversation,
@@ -425,6 +621,12 @@ fn ingest(
         store.UserItem,
         int.to_string(event.id),
       )
+      // The user is in the conversation now: show what was held for it.
+      store.release_held(state.store, conversation)
+      |> list.each(fn(row) {
+        notify(state, Told(row.0, row.1, row.2, FromSystem))
+      })
+    }
     _ -> Nil
   }
   deliver(state, event, to)
@@ -515,7 +717,31 @@ fn commit(
         notify(state, UpdateFailed(plugin, event.id, reason))
       })
       let state = add_loaded(state, Loaded(..loaded, row:))
-      list.fold(queued, state, fn(state, q) { dispatch(state, q, event.origin) })
+      let state = case event.body {
+        primitive.ToolCalled(call:, ..) -> {
+          let replied =
+            list.any(queued, fn(q) {
+              case q.command {
+                primitive.Reply(call: c, ..) -> c == call
+                _ -> False
+              }
+            })
+          case replied {
+            True -> state
+            False ->
+              fail_call(
+                state,
+                call,
+                option.unwrap(error, plugin <> " did not Reply to the call"),
+              )
+          }
+        }
+        _ -> state
+      }
+      let labels = labels_behind(state, event.body)
+      list.fold(queued, state, fn(state, q) {
+        dispatch(state, q, event.origin, labels)
+      })
     }
   }
 }
@@ -526,48 +752,40 @@ pub fn command_id(event: Int, plugin: String, index: Int) -> String {
 
 // --------------------------------------------------------- gate and execute
 
+/// `labels` are those of the run whose tool call made the plugin return
+/// this command, if it was one: what the run read is now in the plugin's
+/// hands.
 fn dispatch(
   state: State,
   queued: store.QueuedCommand,
   origin: Origin,
+  labels: gate.RunLabels,
 ) -> State {
   case dict.get(state.plugins, queued.plugin) {
     Error(Nil) -> state
     Ok(loaded) -> {
-      let verdict = gate.decide(loaded.manifest, queued.command, gate.NoRun)
-      let status = case verdict.decision {
-        gate.Allow -> store.Allowed
-        gate.Ask -> store.Asked
-        gate.Deny(_) -> store.Done
+      let verdict = case args_problem(queued.command) {
+        Error(e) -> gate.Verdict(1, gate.Deny(e))
+        Ok(Nil) ->
+          gate.decide(
+            loaded.manifest,
+            queued.command,
+            labels,
+            state.config.test_tools,
+          )
       }
-      {
-        use <- store.transaction(state.store)
-        store.append(
-          state.store,
-          "GateDecided",
-          Some(queued.event),
-          Some(queued.plugin),
-          Some(queued.id),
-          json.object([
-            #("command", json.string(queued.id)),
-            #("rule", json.int(verdict.rule)),
-            #("result", json.string(gate.decision_name(verdict.decision))),
-            #("reason", case verdict.decision {
-              gate.Deny(reason) -> json.string(reason)
-              _ -> json.null()
-            }),
-            #("answer", json.null()),
-          ]),
-        )
-        store.set_status(state.store, queued.id, status)
-      }
+      gate_record(state, queued, verdict, json.null())
       case verdict.decision {
         gate.Allow -> execute(state, queued, origin)
         gate.Ask -> {
-          notify(
-            state,
-            Waiting(queued.id, queued.plugin, summary(queued.command)),
-          )
+          // A plugin's own command carries the plugin's labels, and those of
+          // the run that called it, if any.
+          let #(_, untrusted) = manifest.labels(loaded.manifest)
+          let untrusted = case labels {
+            gate.Run(untrusted: u, ..) -> untrusted || u
+            gate.NoRun -> untrusted
+          }
+          ask_approval(state, queued, verdict.rule, primitive.main, untrusted)
           state
         }
         gate.Deny(reason) -> {
@@ -585,8 +803,266 @@ fn dispatch(
   }
 }
 
-fn summary(command: Command) -> String {
-  json.to_string(primitive.command_to_json(command))
+/// A core tool's arguments must match its definition before anyone is asked.
+fn args_problem(command: Command) -> Result(Nil, String) {
+  case command {
+    primitive.UseTool(tool:, args:) ->
+      case tools.find(tool) {
+        Ok(t) ->
+          json_schema.check(tools.schema(t.args), args)
+          |> result.map_error(fn(e) { "bad arguments: " <> e })
+        Error(Nil) -> Ok(Nil)
+      }
+    _ -> Ok(Nil)
+  }
+}
+
+/// The labels of the run behind an event: a `ToolCalled` from a run's call
+/// carries that run's labels into the plugin.
+fn labels_behind(state: State, body: EventBody) -> gate.RunLabels {
+  case body {
+    primitive.ToolCalled(call:, ..) ->
+      case is_run_call(call) {
+        True -> {
+          let run = run_of_call(call)
+          case dict.get(state.runs, run) {
+            Ok(running) -> gate.Run(running.private, running.untrusted)
+            Error(Nil) -> {
+              let #(p, u) = store.run_labels(state.store, run)
+              gate.Run(p, u)
+            }
+          }
+        }
+        False -> gate.NoRun
+      }
+    _ -> gate.NoRun
+  }
+}
+
+/// Write the `GateDecided` record and the command's new status.
+fn gate_record(
+  state: State,
+  queued: store.QueuedCommand,
+  verdict: gate.Verdict,
+  answer: json.Json,
+) -> Nil {
+  use <- store.transaction(state.store)
+  store.append(
+    state.store,
+    "GateDecided",
+    Some(queued.event),
+    Some(queued.plugin),
+    Some(queued.id),
+    json.object([
+      #("command", json.string(queued.id)),
+      #("rule", json.int(verdict.rule)),
+      #("result", json.string(gate.decision_name(verdict.decision))),
+      #("reason", case verdict.decision {
+        gate.Deny(reason) -> json.string(reason)
+        _ -> json.null()
+      }),
+      #("answer", answer),
+    ]),
+  )
+  store.set_status(state.store, queued.id, case verdict.decision {
+    gate.Allow -> store.Allowed
+    gate.Ask -> store.Asked
+    gate.Deny(_) -> store.Done
+  })
+}
+
+// ------------------------------------------------------------------ cards
+
+/// Make a card that asks the user to approve a tool, show it, and push it.
+/// `conversation` is where the user's own words are looked up.
+fn ask_approval(
+  state: State,
+  queued: store.QueuedCommand,
+  rule: Int,
+  conversation: String,
+  untrusted: Bool,
+) -> Nil {
+  case queued.command {
+    primitive.UseTool(tool:, args:) -> {
+      let #(effect, key_args) = case tools.find(tool) {
+        Ok(t) -> #(tools.effect_name(t.effect), t.key_args)
+        Error(Nil) -> #("?", [])
+      }
+      cards.approval(
+        queued.id,
+        queued.plugin,
+        tool,
+        effect,
+        rule,
+        args,
+        key_args,
+        store.user_texts(state.store, conversation),
+        untrusted,
+      )
+      |> show_card(state, _)
+    }
+    _ -> Nil
+  }
+}
+
+/// Keep a card, tell the listeners and push one line. A card that exists
+/// already (after a restart) is not shown twice.
+fn show_card(state: State, card: cards.Card) -> Nil {
+  case store.card(state.store, card.id) {
+    Ok(_) -> Nil
+    Error(Nil) -> {
+      let stored = cards.to_stored(card)
+      store.put_card(state.store, stored)
+      notify(state, CardWaiting(card, stored.hash))
+      send_push(state, cards.push_line(card))
+    }
+  }
+}
+
+fn send_push(state: State, line: String) -> Nil {
+  case state.config.push {
+    None -> Nil
+    Some(settings) -> {
+      let listeners = state.listeners
+      process.spawn_unlinked(fn() {
+        case push.send(settings, line) {
+          Ok(Nil) -> Nil
+          Error(reason) ->
+            list.each(listeners, process.send(_, PushFailed(reason)))
+        }
+      })
+      Nil
+    }
+  }
+}
+
+fn answer_card(
+  state: State,
+  id: String,
+  choice: String,
+  hash: String,
+) -> #(State, Result(Nil, String)) {
+  let checked = {
+    use stored <- result.try(
+      store.card(state.store, id) |> result.replace_error("no card " <> id),
+    )
+    use <- guard(stored.answer == None, "the card was answered already")
+    use <- guard(
+      crypto.secure_compare(
+        bit_array.from_string(hash),
+        bit_array.from_string(stored.hash),
+      ),
+      "this is not the card you saw; look at it again",
+    )
+    use card <- result.try(
+      cards.from_stored(stored) |> result.replace_error("bad card " <> id),
+    )
+    use <- guard(
+      list.contains(card.choices, choice),
+      "not a choice: " <> choice,
+    )
+    use queued <- result.try(
+      store.command(state.store, command_of(id))
+      |> result.replace_error("no command for card " <> id),
+    )
+    Ok(#(card, queued))
+  }
+  case checked {
+    Error(e) -> #(state, Error(e))
+    Ok(#(card, queued)) -> {
+      store.answer_card(state.store, id, choice)
+      #(apply_answer(state, card, queued, choice, hash), Ok(Nil))
+    }
+  }
+}
+
+/// A card's id is its command's id; an `unsure` card adds `#unsure`, because
+/// the command had an `approve` card already.
+fn command_of(card: String) -> String {
+  case string.split_once(card, "#") {
+    Ok(#(command, _)) -> command
+    Error(Nil) -> card
+  }
+}
+
+fn unsure_id(command: String, n: Int) -> String {
+  command <> "#unsure-" <> int.to_string(n)
+}
+
+/// The command's `unsure` card that waits for an answer, or the number of
+/// the next one to make.
+fn open_unsure(state: State, command: String, n: Int) -> Result(String, Int) {
+  case store.card(state.store, unsure_id(command, n)) {
+    Error(Nil) -> Error(n)
+    Ok(store.StoredCard(answer: None, id:, ..)) -> Ok(id)
+    Ok(_) -> open_unsure(state, command, n + 1)
+  }
+}
+
+/// Do what an answer asks. The answer is saved first, so after a restart
+/// `recover` can do this again for an answer whose effect was cut off.
+fn apply_answer(
+  state: State,
+  card: cards.Card,
+  queued: store.QueuedCommand,
+  choice: String,
+  hash: String,
+) -> State {
+  let origin = origin_of(state, queued)
+  let answer =
+    json.object([
+      #("choice", json.string(choice)),
+      #("by", json.string("user")),
+      #("card", json.string(hash)),
+    ])
+  case card.kind {
+    cards.Ask -> {
+      finish(state, queued, origin, Ok(value.String(choice)), False)
+      ingest(
+        state,
+        primitive.UserAction(primitive.FromCard(card.id), value.String(choice)),
+        Some(queued.event),
+        primitive.FromUser,
+        To(queued.plugin),
+      )
+      state
+    }
+    cards.Approve | cards.Unsure -> {
+      let rule = case card.details |> value.field("rule") {
+        Ok(value.Int(r)) -> r
+        _ -> 0
+      }
+      // The declaration may have changed since the card was made.
+      let still_allowed = case dict.get(state.plugins, queued.plugin) {
+        Ok(loaded) -> manifest.allows(loaded.manifest, queued.command)
+        Error(Nil) -> Error(queued.plugin <> " is not loaded")
+      }
+      let verdict = case choice == cards.approve || choice == cards.redo {
+        False -> gate.Verdict(rule, gate.Deny("the user said " <> choice))
+        True ->
+          case still_allowed {
+            Ok(Nil) -> gate.Verdict(rule, gate.Allow)
+            Error(reason) -> gate.Verdict(1, gate.Deny(reason))
+          }
+      }
+      gate_record(state, queued, verdict, answer)
+      case verdict.decision {
+        gate.Allow -> execute(state, queued, origin)
+        gate.Deny(reason) -> {
+          finish(state, queued, origin, Error("not done: " <> reason), True)
+          state
+        }
+        gate.Ask -> state
+      }
+    }
+  }
+}
+
+fn guard(ok: Bool, message: String, next: fn() -> Result(a, String)) {
+  case ok {
+    True -> next()
+    False -> Error(message)
+  }
 }
 
 fn not_yet(what: String, step: Int) -> Result(Value, String) {
@@ -596,6 +1072,20 @@ fn not_yet(what: String, step: Int) -> Result(Value, String) {
 fn execute(state: State, queued: store.QueuedCommand, origin: Origin) -> State {
   case queued.command {
     primitive.Tell(conversation, text) -> {
+      // A message the system started on its own counts against the daily
+      // limit. Over it, the message waits until the user opens the
+      // conversation, and it is not pushed. It is held before the command
+      // is marked done, so a restart in between cannot lose it.
+      let held = case origin {
+        FromSystem ->
+          store.count_proactive(state.store, today())
+          > state.config.proactive_per_day
+        primitive.FromUser -> False
+      }
+      case held {
+        True -> store.hold(state.store, queued.id, conversation, text)
+        False -> Nil
+      }
       finish(state, queued, origin, Ok(value.Null), False)
       store.add_conversation_item(
         state.store,
@@ -605,7 +1095,14 @@ fn execute(state: State, queued: store.QueuedCommand, origin: Origin) -> State {
         store.TellItem,
         queued.id,
       )
-      notify(state, Told(queued.id, conversation, text, origin))
+      case held, origin {
+        True, _ -> Nil
+        False, FromSystem -> {
+          notify(state, Told(queued.id, conversation, text, origin))
+          send_push(state, cards.first_line(text))
+        }
+        False, _ -> notify(state, Told(queued.id, conversation, text, origin))
+      }
       state
     }
 
@@ -681,34 +1178,471 @@ fn execute(state: State, queued: store.QueuedCommand, origin: Origin) -> State {
           }
       }
 
-    primitive.Reply(call, _) -> {
-      // The tool server, which waits for replies, comes in step 3.
-      finish(
-        state,
-        queued,
-        origin,
-        Error("no assistant run waits for call " <> call <> " (step 3)"),
-        False,
-      )
-      state
-    }
-
-    primitive.UseTool(tool, _) -> {
-      let step = case tools.find(tool) {
-        Ok(t) -> t.step
-        Error(Nil) -> 3
+    primitive.Reply(call, result) ->
+      case dict.get(state.calls, call) {
+        Ok(#(target, waiter)) if target == queued.plugin -> {
+          process.send(waiter, Ok(result))
+          finish(state, queued, origin, Ok(value.Null), False)
+          State(..state, calls: dict.delete(state.calls, call))
+        }
+        // The call went to another plugin; that one's answer still counts.
+        Ok(_) -> {
+          finish(
+            state,
+            queued,
+            origin,
+            Error("call " <> call <> " was not sent to " <> queued.plugin),
+            False,
+          )
+          state
+        }
+        Error(Nil) -> {
+          finish(
+            state,
+            queued,
+            origin,
+            Error("no assistant run waits for call " <> call),
+            False,
+          )
+          state
+        }
       }
-      finish(state, queued, origin, not_yet("tool " <> tool, step), True)
+
+    primitive.UseTool(tool, args) -> {
+      run_tool(state, queued, origin, tool, args, None)
       state
     }
     primitive.RunAgent(run) -> start_or_wait(state, queued, origin, run)
     primitive.Infer(items, output, via) ->
       start_infer(state, queued, origin, items, output, via)
-    primitive.AskUser(..) -> {
-      finish(state, queued, origin, not_yet("AskUser", 3), True)
+    primitive.AskUser(card) -> {
+      // The answer comes back as a `UserAction`; the command waits until then.
+      store.set_status(state.store, queued.id, store.Asked)
+      show_card(
+        state,
+        cards.Card(
+          id: queued.id,
+          plugin: queued.plugin,
+          kind: cards.Ask,
+          title: card.title,
+          body: card.body,
+          choices: case card.choices {
+            [] -> ["好"]
+            choices -> choices
+          },
+          details: value.Null,
+        ),
+      )
       state
     }
   }
+}
+
+// ------------------------------------------------------------------ tools
+
+/// Run a core tool in a process of its own. Its result comes back as
+/// `ToolRan`.
+fn run_tool(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  tool: String,
+  args: Value,
+  inline: Option(#(String, Subject(Result(Value, String)))),
+) -> Nil {
+  let self = state.self
+  let ran = fn(result) {
+    process.send(self, ToolRan(queued, origin, result, inline))
+  }
+  case tools.ready(tool, state.config.test_tools) {
+    Error(Nil) -> ran(Error("tool " <> tool <> " cannot run now"))
+    Ok(t) ->
+      case json_schema.check(tools.schema(t.args), args) {
+        Error(e) -> ran(Error("bad arguments: " <> e))
+        Ok(Nil) -> {
+          process.spawn_unlinked(fn() {
+            ran(case rescue(fn() { tools.run(t, args) }) {
+              Ok(result) -> result
+              Error(crash) -> Error("the tool crashed: " <> crash)
+            })
+          })
+          Nil
+        }
+      }
+  }
+}
+
+fn tool_ran(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  result: Result(Value, String),
+  inline: Option(#(String, Subject(Result(Value, String)))),
+) -> State {
+  let run_gone = case inline {
+    Some(#(run, _)) -> !dict.has_key(state.runs, run)
+    None -> False
+  }
+  case inline {
+    // A run that ended while its allowed tool ran: the result is recorded,
+    // but not sent to the plugin. Sending it would start a new run, which
+    // could hit the same slow tool and loop without the user.
+    Some(_) if run_gone -> {
+      finish(state, queued, origin, result, False)
+      state
+    }
+    // A plugin's `UseTool`, or a run's call that the user approved after the
+    // run ended: the result goes to the plugin as an event.
+    None -> {
+      finish(state, queued, origin, result, True)
+      state
+    }
+    Some(#(run, waiter)) -> {
+      finish(state, queued, origin, result, False)
+      process.send(waiter, result)
+      case queued.command, result {
+        primitive.UseTool(tool:, ..), Ok(_) ->
+          case tools.find(tool) {
+            Ok(t) ->
+              turn_on(state, run, t.opens_private, t.opens_untrusted, tool)
+            Error(Nil) -> state
+          }
+        _, _ -> state
+      }
+    }
+  }
+}
+
+/// Turn on run labels after the run read something. Labels only turn on,
+/// and the session keeps them. The step that turned them on is recorded.
+fn turn_on(
+  state: State,
+  run: String,
+  private: Bool,
+  untrusted: Bool,
+  by: String,
+) -> State {
+  case dict.get(state.runs, run) {
+    Error(Nil) -> state
+    Ok(running) -> {
+      let new_private = running.private || private
+      let new_untrusted = running.untrusted || untrusted
+      case
+        new_private == running.private && new_untrusted == running.untrusted
+      {
+        True -> state
+        False -> {
+          agent_step(
+            state,
+            running.queued,
+            running.steps,
+            "labels",
+            json.object([
+              #("private", json.bool(new_private)),
+              #("untrusted", json.bool(new_untrusted)),
+              #("by", json.string(by)),
+            ]),
+          )
+          case running.session {
+            Some(key) ->
+              case store.session(state.store, key) {
+                Ok(row) ->
+                  store.put_session(
+                    state.store,
+                    store.Session(
+                      ..row,
+                      private: new_private,
+                      untrusted: new_untrusted,
+                    ),
+                  )
+                Error(Nil) -> Nil
+              }
+            None -> Nil
+          }
+          let running =
+            Running(
+              ..running,
+              private: new_private,
+              untrusted: new_untrusted,
+              steps: running.steps + 1,
+            )
+          State(..state, runs: dict.insert(state.runs, run, running))
+        }
+      }
+    }
+  }
+}
+
+/// The run that has this address on the tool server, if the token is right.
+fn find_run(
+  state: State,
+  key: String,
+  token: String,
+) -> Result(#(String, Running), String) {
+  let refused = "this run has ended, or the token is wrong"
+  use id <- result.try(
+    dict.get(state.run_keys, key) |> result.replace_error(refused),
+  )
+  use running <- result.try(
+    dict.get(state.runs, id) |> result.replace_error(refused),
+  )
+  case
+    token != ""
+    && crypto.secure_compare(
+      bit_array.from_string(token),
+      bit_array.from_string(running.token),
+    )
+  {
+    True -> Ok(#(id, running))
+    False -> Error(refused)
+  }
+}
+
+fn list_tools(run_tools: Dict(String, RunTool)) -> List(toolserver.Listed) {
+  dict.to_list(run_tools)
+  |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+  |> list.map(fn(pair) {
+    case pair.1 {
+      CoreToolOf(t) ->
+        toolserver.Listed(pair.0, t.description, tools.schema(t.args))
+      PluginToolOf(plugin, t) ->
+        toolserver.Listed(
+          pair.0,
+          t.description <> " (from the plugin " <> plugin <> ")",
+          tools.schema(t.args),
+        )
+    }
+  })
+}
+
+/// The tools a run can call: never more than its plugin's declaration.
+/// Core tools are those in `uses.tools` that can run now, narrowed to
+/// `run.tools` if the run names any. Plugin tools need
+/// `uses.all_plugin_tools`; then every tool any plugin provides is there.
+fn tools_of_run(
+  state: State,
+  plugin: String,
+  run: AgentRun,
+) -> Dict(String, RunTool) {
+  case dict.get(state.plugins, plugin) {
+    Error(Nil) -> dict.new()
+    Ok(loaded) -> {
+      let uses = loaded.manifest.uses
+      let core_tools =
+        set.to_list(uses.tools)
+        |> list.filter(fn(id) {
+          run.tools == [] || list.contains(run.tools, id)
+        })
+        |> list.filter_map(fn(id) {
+          tools.ready(id, state.config.test_tools)
+          |> result.map(fn(t) { #(tool_name(id), CoreToolOf(t)) })
+        })
+      let plugin_tools = case uses.all_plugin_tools {
+        False -> []
+        True ->
+          dict.values(state.plugins)
+          |> list.flat_map(fn(other) {
+            list.map(other.manifest.provides, fn(t) {
+              #(
+                other.row.name <> "__" <> t.name,
+                PluginToolOf(other.row.name, t),
+              )
+            })
+          })
+      }
+      // Core tools first: a name that two tools share goes to the first.
+      list.fold(list.append(core_tools, plugin_tools), dict.new(), fn(d, pair) {
+        case dict.has_key(d, pair.0) {
+          True -> d
+          False -> dict.insert(d, pair.0, pair.1)
+        }
+      })
+    }
+  }
+}
+
+/// MCP tool names allow letters, digits, `_` and `-`, so `web.open` becomes
+/// `web__open`.
+fn tool_name(id: String) -> String {
+  string.replace(id, ".", "__")
+}
+
+const waiting_for_approval =
+  "Not done yet: this call needs the user's approval, and Golem has asked them. Nothing has been sent or changed. End this turn now and tell the user that it waits for their approval. When they answer, you get the result in a new turn."
+
+/// One call from a run. Each call is a command with its own id, and goes
+/// through the gate.
+fn tool_call(
+  state: State,
+  key: String,
+  token: String,
+  name: String,
+  args: Value,
+  reply: Subject(Result(Value, String)),
+) -> State {
+  case find_run(state, key, token) {
+    Error(e) -> {
+      process.send(reply, Error(e))
+      state
+    }
+    Ok(#(run, running)) ->
+      case dict.get(running.tools, name) {
+        Error(Nil) -> {
+          process.send(reply, Error("this run has no tool named " <> name))
+          state
+        }
+        Ok(tool) -> {
+          let n = running.calls + 1
+          let call = run <> "/tool/" <> int.to_string(n)
+          let queued = running.queued
+          agent_step(
+            state,
+            queued,
+            running.steps,
+            "tool_call",
+            json.object([
+              #("call", json.string(call)),
+              #("tool", json.string(name)),
+              #("args", value.to_json(args)),
+            ]),
+          )
+          let running = Running(..running, calls: n, steps: running.steps + 1)
+          let state =
+            State(..state, runs: dict.insert(state.runs, run, running))
+          case tool {
+            PluginToolOf(plugin, t) ->
+              call_plugin(state, run, running, call, plugin, t, args, reply)
+            CoreToolOf(t) ->
+              call_core_tool(state, run, running, call, t, args, reply)
+          }
+        }
+      }
+  }
+}
+
+/// A plugin's tool: a `ToolCalled` event to that plugin, which answers with
+/// `Reply`. The plugin's labels turn on in the run.
+fn call_plugin(
+  state: State,
+  run: String,
+  running: Running,
+  call: String,
+  plugin: String,
+  tool: manifest.Tool,
+  args: Value,
+  reply: Subject(Result(Value, String)),
+) -> State {
+  case json_schema.check(tools.schema(tool.args), args) {
+    Error(e) -> {
+      process.send(reply, Error("bad arguments: " <> e))
+      state
+    }
+    Ok(Nil) -> {
+      let state =
+        State(..state, calls: dict.insert(state.calls, call, #(plugin, reply)))
+      let _ =
+        ingest(
+          state,
+          primitive.ToolCalled(call, tool.name, args),
+          Some(running.queued.event),
+          running.origin,
+          To(plugin),
+        )
+      let #(private, untrusted) = case dict.get(state.plugins, plugin) {
+        Ok(loaded) -> manifest.labels(loaded.manifest)
+        Error(Nil) -> #(False, False)
+      }
+      turn_on(state, run, private, untrusted, plugin <> "." <> tool.name)
+    }
+  }
+}
+
+/// A core tool: a `UseTool` command of the run's plugin, through the gate.
+/// If the gate asks, the call returns at once and the run can end; the
+/// result comes later as a `CommandDone` to the plugin.
+fn call_core_tool(
+  state: State,
+  run: String,
+  running: Running,
+  call: String,
+  tool: tools.CoreTool,
+  args: Value,
+  reply: Subject(Result(Value, String)),
+) -> State {
+  let queued =
+    QueuedCommand(
+      id: call,
+      plugin: running.queued.plugin,
+      event: running.queued.event,
+      command: primitive.UseTool(tool.id, args),
+    )
+  store.add_command(state.store, queued)
+  let verdict = case
+    dict.get(state.plugins, queued.plugin),
+    args_problem(queued.command)
+  {
+    _, Error(e) -> gate.Verdict(1, gate.Deny(e))
+    Ok(loaded), Ok(Nil) ->
+      gate.decide(
+        loaded.manifest,
+        queued.command,
+        gate.Run(running.private, running.untrusted),
+        state.config.test_tools,
+      )
+    Error(Nil), _ -> gate.Verdict(1, gate.Deny("the plugin is gone"))
+  }
+  gate_record(state, queued, verdict, json.null())
+  case verdict.decision {
+    gate.Allow -> {
+      run_tool(
+        state,
+        queued,
+        running.origin,
+        tool.id,
+        args,
+        Some(#(run, reply)),
+      )
+      state
+    }
+    gate.Ask -> {
+      ask_approval(
+        state,
+        queued,
+        verdict.rule,
+        option.unwrap(running.conversation, primitive.main),
+        running.untrusted,
+      )
+      process.send(reply, Ok(value.String(waiting_for_approval)))
+      state
+    }
+    gate.Deny(reason) -> {
+      finish(state, queued, running.origin, Error(reason), False)
+      process.send(reply, Error("refused by the gate: " <> reason))
+      state
+    }
+  }
+}
+
+/// A call of a plugin tool that will get no `Reply`.
+fn fail_call(state: State, call: String, reason: String) -> State {
+  case dict.get(state.calls, call) {
+    Ok(#(_, waiter)) -> {
+      process.send(waiter, Error(reason))
+      State(..state, calls: dict.delete(state.calls, call))
+    }
+    Error(Nil) -> state
+  }
+}
+
+/// Today's date in the core's local time, for the daily limit.
+fn today() -> String {
+  let #(date, _) =
+    timestamp.to_calendar(timestamp.system_time(), calendar.local_offset())
+  int.to_string(date.year)
+  <> "-"
+  <> string.pad_start(int.to_string(calendar.month_to_int(date.month)), 2, "0")
+  <> "-"
+  <> string.pad_start(int.to_string(date.day), 2, "0")
 }
 
 /// Record that a command finished. If `reply` is true, send its result back
@@ -854,12 +1788,12 @@ fn start_or_wait(
                 )
               State(..state, waiting:)
             }
-            False -> start_agent(state, queued, origin, run, False, 0)
+            False -> start_agent(state, queued, origin, run, False, 0, 0)
           }
         }
       }
     primitive.ClaudeCode, primitive.Sandbox, None ->
-      start_agent(state, queued, origin, run, False, 0)
+      start_agent(state, queued, origin, run, False, 0, 0)
   }
 }
 
@@ -893,6 +1827,7 @@ fn start_agent(
   run: AgentRun,
   rebuild: Bool,
   first_step: Int,
+  first_call: Int,
 ) -> State {
   let key = option.map(run.session, session_key(queued.plugin, _))
   let saved = case key {
@@ -924,6 +1859,9 @@ fn start_agent(
       // in the backend session. It is saved only if the run succeeds.
       let sent_upto = store.last_seq(state.store)
       let sent_anchor = option.unwrap(resolved.until, sent_upto + 1)
+      let run_tools = tools_of_run(state, queued.plugin, run)
+      let tool_key = random_text(16)
+      let token = random_text(32)
       {
         use <- store.transaction(state.store)
         agent_step(
@@ -940,10 +1878,13 @@ fn start_agent(
             #("untrusted", json.bool(untrusted)),
             #("refs", json.preprocessed_array(resolved.refs)),
             #("dropped_history", json.int(resolved.dropped)),
-            #("tools", json.array(run.tools, json.string)),
+            #("asked_tools", json.array(run.tools, json.string)),
             #(
-              "tools_note",
-              json.string("Golem tools come with the tool server in step 3"),
+              "tools",
+              json.array(
+                dict.keys(run_tools) |> list.sort(string.compare),
+                json.string,
+              ),
             ),
           ]),
         )
@@ -974,6 +1915,14 @@ fn start_agent(
         queued.plugin
         <> "/"
         <> option.unwrap(run.session, ".run-" <> agent.new_session_id())
+      let server =
+        claude.ToolServer(
+          url: "http://127.0.0.1:"
+            <> int.to_string(state.tool_port)
+            <> "/mcp/"
+            <> tool_key,
+          token:,
+        )
       let pid =
         spawn_run(state, queued, origin, AgentKind(run, live), fn() {
           agent.run_agent(
@@ -982,12 +1931,21 @@ fn start_agent(
             resolved.prompt,
             run.output,
             session,
+            server,
             workspace,
             fn(progress) { process.send(self, RunProgress(id, progress)) },
           )
         })
       let running =
         Running(
+          queued:,
+          origin:,
+          key: tool_key,
+          token:,
+          tools: run_tools,
+          calls: first_call,
+          private:,
+          untrusted:,
           conversation: run.stream_to,
           session: key,
           steps: first_step + 1,
@@ -995,9 +1953,18 @@ fn start_agent(
           sent_anchor:,
           pid:,
         )
-      State(..state, runs: dict.insert(state.runs, id, running))
+      State(
+        ..state,
+        runs: dict.insert(state.runs, id, running),
+        run_keys: dict.insert(state.run_keys, tool_key, id),
+      )
     }
   }
+}
+
+/// Random text from strong random bytes, as hex.
+fn random_text(bytes: Int) -> String {
+  crypto.strong_random_bytes(bytes) |> bit_array.base16_encode
 }
 
 fn start_infer(
@@ -1044,6 +2011,14 @@ fn start_infer(
             })
           let running =
             Running(
+              queued:,
+              origin:,
+              key: "",
+              token: "",
+              tools: dict.new(),
+              calls: 0,
+              private: resolved.private,
+              untrusted: resolved.untrusted,
               conversation: None,
               session: None,
               steps: 1,
@@ -1090,7 +2065,26 @@ fn run_ended(
     // finished as interrupted).
     Error(Nil) -> state
     Ok(running) -> {
-      let state = State(..state, runs: dict.delete(state.runs, id))
+      // The run's token stops working, and its waiting calls end.
+      let prefix = id <> "/tool/"
+      let calls =
+        dict.filter(state.calls, fn(call, pair) {
+          let #(_, waiter) = pair
+          case string.starts_with(call, prefix) {
+            True -> {
+              process.send(waiter, Error("the run ended"))
+              False
+            }
+            False -> True
+          }
+        })
+      let state =
+        State(
+          ..state,
+          runs: dict.delete(state.runs, id),
+          run_keys: dict.delete(state.run_keys, running.key),
+          calls:,
+        )
       case kind, result {
         // The backend lost the session. Build the whole context again from
         // the log and start a new session. The run keeps its place.
@@ -1102,7 +2096,15 @@ fn run_ended(
             "session_lost",
             claude.final_to_json(final),
           )
-          start_agent(state, queued, origin, run, True, running.steps + 1)
+          start_agent(
+            state,
+            queued,
+            origin,
+            run,
+            True,
+            running.steps + 1,
+            running.calls,
+          )
         }
         _, _ -> end_run(state, queued, origin, kind, result, running)
       }
@@ -1237,7 +2239,7 @@ fn next_waiting(state: State, key: Option(String)) -> State {
             State(..state, waiting: dict.insert(state.waiting, key, rest))
           case queued.command {
             primitive.RunAgent(run) ->
-              start_agent(state, queued, origin, run, False, 0)
+              start_agent(state, queued, origin, run, False, 0, 0)
             _ -> state
           }
         }
@@ -1333,18 +2335,95 @@ fn recover(state: State) -> State {
           finish(state, q, origin_of(state, q), Error(interrupted), True)
           state
         }
-        _, True -> execute(state, q, origin_of(state, q))
+        // A run's own call that nobody approved: the run is gone, and the
+        // tool would answer no one.
+        _, True ->
+          case
+            is_run_call(q.id) && store.card(state.store, q.id) == Error(Nil)
+          {
+            True -> {
+              finish(state, q, origin_of(state, q), Error(interrupted), False)
+              state
+            }
+            False -> execute(state, q, origin_of(state, q))
+          }
         _, False -> {
           store.set_status(state.store, q.id, store.Uncertain)
-          notify(state, Uncertain(q.id, q.plugin, summary(q.command)))
           state
         }
       }
     })
-  // 2. Commands that were committed but never went through the gate.
+  // 2. Commands that were committed but never went through the gate. A
+  //    run's call that got no further ends with the run.
   let state =
     store.commands_with_status(state.store, store.New)
-    |> list.fold(state, fn(state, q) { dispatch(state, q, origin_of(state, q)) })
+    |> list.fold(state, fn(state, q) {
+      case is_run_call(q.id) {
+        True -> {
+          finish(state, q, origin_of(state, q), Error(interrupted), False)
+          state
+        }
+        False -> {
+          let labels = case store.event(state.store, q.event) {
+            Ok(event) -> labels_behind(state, event.body)
+            Error(Nil) -> gate.NoRun
+          }
+          dispatch(state, q, origin_of(state, q), labels)
+        }
+      }
+    })
+  // Commands that wait for the user (Asked). A card that was never saved
+  // is made again; an answer whose effect was cut off is done again: the
+  // command is still Asked, so nothing ran after the answer.
+  let state =
+    store.commands_with_status(state.store, store.Asked)
+    |> list.fold(state, fn(state, q) {
+      case store.card(state.store, q.id) {
+        Ok(store.StoredCard(answer: Some(choice), hash:, ..) as stored) ->
+          case cards.from_stored(stored) {
+            Ok(card) -> apply_answer(state, card, q, choice, hash)
+            Error(Nil) -> state
+          }
+        Ok(_) -> state
+        Error(Nil) ->
+          case q.command {
+            primitive.UseTool(..) -> {
+              let labels = case store.event(state.store, q.event) {
+                Ok(event) -> labels_behind(state, event.body)
+                Error(Nil) -> gate.NoRun
+              }
+              let #(_, untrusted) = case is_run_call(q.id) {
+                True -> store.run_labels(state.store, run_of_call(q.id))
+                False ->
+                  case dict.get(state.plugins, q.plugin) {
+                    Ok(loaded) -> manifest.labels(loaded.manifest)
+                    Error(Nil) -> #(True, True)
+                  }
+              }
+              let untrusted = case labels {
+                gate.Run(untrusted: u, ..) -> untrusted || u
+                gate.NoRun -> untrusted
+              }
+              ask_approval(state, q, 2, primitive.main, untrusted)
+              state
+            }
+            primitive.AskUser(..) -> execute(state, q, origin_of(state, q))
+            _ -> state
+          }
+      }
+    })
+  // Each External command that may or may not have run (Uncertain) asks the
+  // user. An answered card is never used again: if a redo was cut off too,
+  // that is a new uncertainty, and it gets a new card.
+  store.commands_with_status(state.store, store.Uncertain)
+  |> list.each(fn(q) {
+    case q.command, open_unsure(state, q.id, 1) {
+      _, Ok(_) -> Nil
+      primitive.UseTool(tool:, args:), Error(n) ->
+        show_card(state, cards.unsure(unsure_id(q.id, n), q.plugin, tool, args))
+      _, _ -> Nil
+    }
+  })
   // 3. Events that plugins did not process.
   dict.each(state.plugins, fn(name, loaded) {
     store.pending_events(state.store, name, loaded.row.last_event)
@@ -1356,6 +2435,18 @@ fn recover(state: State) -> State {
 }
 
 const interrupted = "interrupted: the core restarted while this run was going"
+
+/// The ids of a run's tool calls are `<run>/tool/<n>`.
+fn is_run_call(id: String) -> Bool {
+  string.contains(id, "/tool/")
+}
+
+fn run_of_call(id: String) -> String {
+  case string.split_once(id, "/tool/") {
+    Ok(#(run, _)) -> run
+    Error(Nil) -> id
+  }
+}
 
 fn origin_of(state: State, queued: store.QueuedCommand) -> Origin {
   case store.event(state.store, queued.event) {

@@ -56,3 +56,14 @@ The `CommandDone` of a `RunAgent` or an `Infer` carries:
 
 A run that fails, times out, or was cut off by a restart of the core gives
 `{"error": "..."}`.
+
+## Cards and tool calls
+
+- The answer to an `AskUser` comes back as `UserAction` with
+  `source = {"type": "Card", "card": "<the AskUser command id>"}` and `value`
+  the chosen choice as a string. The `AskUser` command gets no `CommandDone`.
+- A tool that the assistant calls during a run has the command id
+  `<run>/tool/<n>`, where `<run>` is the `RunAgent` command id. A plugin tool
+  arrives as `ToolCalled` with that id as `call`. A core tool that waited for
+  the user's approval sends its result as `CommandDone` with that id to the
+  plugin that started the run.

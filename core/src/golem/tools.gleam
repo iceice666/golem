@@ -3,6 +3,8 @@
 //// declare them.
 
 import gleam/list
+import gleam/result
+import golem/value.{type Value}
 
 pub type Effect {
   /// Only reads.
@@ -21,24 +23,128 @@ pub type CoreTool {
     opens_private: Bool,
     /// The run has read content that the user did not write.
     opens_untrusted: Bool,
-    /// The implementation step of the spec that adds this tool.
+    /// The implementation step of the spec that adds this tool. 0 marks the
+    /// tools for tests, which run only when the config turns them on.
     step: Int,
+    description: String,
+    /// The arguments: name, type (`string`, `number`, `integer`, `boolean`)
+    /// and whether it is required.
+    args: List(#(String, String, Bool)),
+    /// The arguments whose source the approval card shows.
+    key_args: List(String),
   )
 }
 
 pub const all = [
-  CoreTool("memory.read", ReadOnly, True, False, 5),
-  CoreTool("memory.propose", Reversible, False, False, 5),
-  CoreTool("gmail.read", ReadOnly, True, True, 5),
-  CoreTool("gmail.send", External, False, False, 5),
-  CoreTool("web.search", ReadOnly, False, True, 3),
-  CoreTool("web.open", ReadOnly, False, True, 3),
-  CoreTool("session.start", External, False, False, 6),
-  CoreTool("plugin.propose", Reversible, False, False, 4),
+  CoreTool("memory.read", ReadOnly, True, False, 5, "", [], []),
+  CoreTool("memory.propose", Reversible, False, False, 5, "", [], []),
+  CoreTool("gmail.read", ReadOnly, True, True, 5, "", [], []),
+  CoreTool("gmail.send", External, False, False, 5, "", [], ["to"]),
+  CoreTool("web.search", ReadOnly, False, True, 3, "", [], []),
+  CoreTool("web.open", ReadOnly, False, True, 3, "", [], ["url"]),
+  CoreTool("session.start", External, False, False, 6, "", [], []),
+  CoreTool("plugin.propose", Reversible, False, False, 4, "", [], []),
+  // Stand-ins for tests, one of each effect. They do nothing outside the core.
+  CoreTool(
+    "test.read",
+    ReadOnly,
+    True,
+    True,
+    0,
+    "Test tool: read a fake private message that someone else wrote.",
+    [#("what", "string", False)],
+    [],
+  ),
+  CoreTool(
+    "test.write",
+    Reversible,
+    False,
+    False,
+    0,
+    "Test tool: write a note that can be undone.",
+    [#("note", "string", True)],
+    [],
+  ),
+  CoreTool(
+    "test.send",
+    External,
+    False,
+    False,
+    0,
+    "Test tool: send a message to someone. Pretends to reach outside.",
+    [#("to", "string", True), #("text", "string", True)],
+    ["to"],
+  ),
 ]
 
 pub fn find(id: String) -> Result(CoreTool, Nil) {
   list.find(all, fn(t) { t.id == id })
+}
+
+/// A tool that can run now: its step is done, or it is a test tool and the
+/// config turns test tools on.
+pub fn ready(id: String, testing: Bool) -> Result(CoreTool, Nil) {
+  use tool <- result.try(find(id))
+  case tool.step, testing {
+    0, True -> Ok(tool)
+    0, False -> Error(Nil)
+    _, _ -> Error(Nil)
+  }
+}
+
+/// Run a tool that is ready. Steps 3 to 6 add the real tools here.
+pub fn run(tool: CoreTool, args: Value) -> Result(Value, String) {
+  let text = fn(name) {
+    case value.field(args, name) {
+      Ok(value.String(s)) -> s
+      _ -> ""
+    }
+  }
+  case tool.id {
+    "test.read" ->
+      Ok(
+        value.Object([
+          #("from", value.String("someone@example.com")),
+          #("text", value.String("Fake message about " <> text("what") <> ".")),
+        ]),
+      )
+    "test.write" -> Ok(value.Object([#("written", value.String(text("note")))]))
+    "test.send" ->
+      Ok(
+        value.Object([
+          #("sent", value.Bool(True)),
+          #("to", value.String(text("to"))),
+        ]),
+      )
+    id -> Error("tool " <> id <> " has no implementation yet")
+  }
+}
+
+/// The JSON Schema of a tool's arguments, for the tool server.
+pub fn schema(args: List(#(String, String, Bool))) -> Value {
+  value.Object([
+    #("type", value.String("object")),
+    #(
+      "properties",
+      value.Object(
+        list.map(args, fn(a) {
+          #(a.0, value.Object([#("type", value.String(a.1))]))
+        }),
+      ),
+    ),
+    #(
+      "required",
+      value.Array(
+        list.filter_map(args, fn(a) {
+          case a.2 {
+            True -> Ok(value.String(a.0))
+            False -> Error(Nil)
+          }
+        }),
+      ),
+    ),
+    #("additionalProperties", value.Bool(False)),
+  ])
 }
 
 pub fn effect_name(effect: Effect) -> String {

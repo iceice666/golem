@@ -14,5 +14,5 @@ timers = false
 tell = true
 emits = []
 queries = []
-# 一輪能用所有 plugin 提供的工具。只有對話 plugin 能宣告。工具伺服器在第 3 步。
+# 一輪能用所有 plugin 提供的工具。只有對話 plugin 能宣告。
 all_plugin_tools = true

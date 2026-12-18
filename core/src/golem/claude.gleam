@@ -1,12 +1,21 @@
 //// The Claude Code CLI (`claude -p`) as a backend: the flags the core starts
 //// it with, and how the core reads what it prints.
 ////
-//// The flags shut out everything that is not Golem's (checked with a real run,
-//// 2026-12-18): `--safe-mode` skips CLAUDE.md, skills, plugins, hooks and
-//// MCP servers but keeps the subscription login; `--setting-sources ""` skips
-//// the user's settings; `--strict-mcp-config` and `--disallowedTools mcp__*`
-//// keep out MCP servers configured elsewhere. `--bare` is not used: it never
-//// reads the OAuth login, so it cannot run on the subscription.
+//// The flags shut out everything that is not Golem's (checked with real runs,
+//// 2026-12-18). `--bare` is not used: it never reads the OAuth login, so it
+//// cannot run on the subscription.
+////
+//// - `Infer`: `--safe-mode` skips CLAUDE.md, skills, plugins, hooks and MCP
+////   servers but keeps the login; `--setting-sources ""` skips the user's
+////   settings; `--strict-mcp-config` and `--disallowedTools mcp__*` keep out
+////   MCP servers configured elsewhere.
+//// - `RunAgent`: `--safe-mode` also turns off the servers of `--mcp-config`,
+////   so the run could not reach Golem's tool server. It uses instead
+////   `--setting-sources ""` (no user settings, so no hooks or plugins from
+////   them), `--disable-slash-commands` (no skills or commands),
+////   `--strict-mcp-config` with Golem's server only, and the environment
+////   variable `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. A real run with these saw
+////   no CLAUDE.md (the user's or a parent folder's), no memory and no hooks.
 
 import gleam/json
 import gleam/list
@@ -16,10 +25,22 @@ import gleam/string
 import golem/config
 import golem/value.{type Value}
 
-const shared_flags = [
+const infer_flags = [
   "-p", "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
   "--disallowedTools", "mcp__*",
 ]
+
+/// Environment for a `RunAgent`; see the top of this module.
+pub const agent_env = [#("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")]
+
+/// The name of Golem's MCP server in the run. The backend calls its tools
+/// `mcp__golem__<name>`.
+pub const server_name = "golem"
+
+/// Where a run reaches the tool server, and its token.
+pub type ToolServer {
+  ToolServer(url: String, token: String)
+}
 
 /// The flags of one `Infer`: no tools, no session, one JSON result.
 pub fn infer_args(
@@ -30,7 +51,7 @@ pub fn infer_args(
   list.flatten([
     backend.runner,
     [backend.claude],
-    shared_flags,
+    infer_flags,
     ["--tools", "", "--no-session-persistence"],
     ["--system-prompt", system, "--output-format", "json"],
     schema_flag(output),
@@ -47,14 +68,36 @@ pub type Session {
 
 /// The flags of one `RunAgent` in the sandbox. The backend keeps only file
 /// tools and, if the config allows it, the shell. Everything else goes
-/// through Golem's tools (step 3).
+/// through Golem's tool server.
 pub fn agent_args(
   backend: config.Backend,
   system: String,
   output: Option(Value),
   session: Session,
+  tools: ToolServer,
 ) -> List(String) {
-  let #(tools, mode) = case backend.allow_shell {
+  let mcp =
+    json.object([
+      #(
+        "mcpServers",
+        json.object([
+          #(
+            server_name,
+            json.object([
+              #("type", json.string("http")),
+              #("url", json.string(tools.url)),
+              #(
+                "headers",
+                json.object([
+                  #("Authorization", json.string("Bearer " <> tools.token)),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+    ])
+  let #(builtin, mode) = case backend.allow_shell {
     // Without a runner that isolates the run, Bash would run as the user.
     True -> #("Read,Write,Edit,Glob,Grep,Bash", "bypassPermissions")
     // `acceptEdits` allows file edits in the run's folder. Anything else
@@ -64,8 +107,11 @@ pub fn agent_args(
   list.flatten([
     backend.runner,
     [backend.claude],
-    shared_flags,
-    ["--tools", tools, "--permission-mode", mode],
+    ["-p", "--setting-sources", "", "--disable-slash-commands"],
+    ["--strict-mcp-config", "--mcp-config", json.to_string(mcp)],
+    // Every tool of Golem's server may run; the core's gate decides.
+    ["--allowedTools", "mcp__" <> server_name],
+    ["--tools", builtin, "--permission-mode", mode],
     ["--system-prompt", system],
     [
       "--output-format",

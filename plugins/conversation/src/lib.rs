@@ -7,6 +7,10 @@
 //!   reply in the conversation while it is written.
 //! - The run's `CommandDone` comes back. The plugin records the turn. If the
 //!   run failed, it says so in the conversation.
+//! - A tool that needs the user's approval ends the run at once. When the user
+//!   answers, the tool's result comes back as a `CommandDone` of the call
+//!   (`<run>/tool/<n>`). The plugin starts a new run in the same session, with
+//!   that result as its input.
 //!
 //! The state keeps only references (event and command ids). The text stays in
 //! the event log.
@@ -53,30 +57,47 @@ fn command_id(event: EventId, index: usize) -> CommandId {
     format!("{event}/conversation/{index}")
 }
 
+/// Start a run in `conversation` whose input is the event `event`.
+fn start_turn(state: &mut State, conversation: ConversationId, event: EventId) -> Command {
+    let context = vec![
+        ContextItem::instruction(INSTRUCTION),
+        ContextItem::memory(),
+        ContextItem::history(&conversation, HISTORY_BUDGET),
+        ContextItem::event(event),
+    ];
+    let run = AgentRun::chat(context, &conversation, &conversation);
+    state.turns.push(Turn {
+        conversation,
+        message: event,
+        run: command_id(event, 0),
+        status: Status::Running,
+    });
+    if state.turns.len() > MAX_TURNS {
+        state.turns.remove(0);
+    }
+    Command::run_agent(run)
+}
+
 pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
     match event.body {
         EventBody::UserMessage { conversation, .. } => {
-            let context = vec![
-                ContextItem::instruction(INSTRUCTION),
-                ContextItem::memory(),
-                ContextItem::history(&conversation, HISTORY_BUDGET),
-                ContextItem::event(event.id),
-            ];
-            let run = AgentRun::chat(context, &conversation, &conversation);
-            state.turns.push(Turn {
-                conversation,
-                message: event.id,
-                run: command_id(event.id, 0),
-                status: Status::Running,
-            });
-            if state.turns.len() > MAX_TURNS {
-                state.turns.remove(0);
-            }
-            (state, vec![Command::run_agent(run)])
+            let run = start_turn(&mut state, conversation, event.id);
+            (state, vec![run])
         }
         EventBody::CommandDone { command, result } => {
             let Some(turn) = state.turns.iter_mut().find(|t| t.run == command) else {
-                return (state, vec![]);
+                // The result of a tool that the user approved or refused after
+                // the run ended: the assistant continues from it.
+                let caller = state
+                    .turns
+                    .iter()
+                    .find(|t| command.starts_with(&format!("{}/tool/", t.run)));
+                let Some(caller) = caller else {
+                    return (state, vec![]);
+                };
+                let conversation = caller.conversation.clone();
+                let run = start_turn(&mut state, conversation, event.id);
+                return (state, vec![run]);
             };
             match result {
                 CommandResult::Ok(_) => {
@@ -151,6 +172,25 @@ mod tests {
         let (state, commands) = update(state, done);
         assert!(commands.is_empty());
         assert_eq!(state.turns[0].status, Status::Done);
+    }
+
+    #[test]
+    fn an_approved_tool_continues_the_session() {
+        let (state, _) = update(State::default(), message(12, "send it"));
+        let done = event(
+            20,
+            EventBody::CommandDone {
+                command: "12/conversation/0/tool/1".into(),
+                result: CommandResult::Ok(json!({ "sent": true })),
+            },
+        );
+        let (state, commands) = update(state, done);
+        let Command::RunAgent { run } = &commands[0] else {
+            panic!("expected RunAgent, got {commands:?}");
+        };
+        assert_eq!(run.session.as_deref(), Some("main"));
+        assert_eq!(run.context.last(), Some(&ContextItem::event(20)));
+        assert_eq!(state.turns[1].run, "20/conversation/0");
     }
 
     #[test]

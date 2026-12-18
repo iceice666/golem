@@ -50,6 +50,8 @@ let
   wrapper = pkgs.writeShellScriptBin "golem-agent-claude" ''
     export CLAUDE_CONFIG_DIR=${lib.escapeShellArg cfg.configDir}
     export DISABLE_AUTOUPDATER=1
+    # sudo drops the core's environment, so the run's settings are set here.
+    export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
     exec ${lib.getExe cfg.claude} "$@"
   '';
   v4 = builtins.filter (a: !(lib.hasInfix ":" a)) cfg.allowedAddresses;

@@ -213,10 +213,10 @@ pub fn tool_call_timer_and_query_test() {
   let assert Some(fired_id) = fired.event
   let assert Ok(event) = store.event(s, fired_id)
   assert event.cause == Some(id)
-  // Reply has nowhere to go until the tool server exists (step 3).
+  // An injected call has no run waiting for it, so the Reply goes nowhere.
   let assert [_, executed] =
     store.records_about_command(s, int.to_string(id) <> "/homework/0")
-  assert string.contains(executed.data, "step 3")
+  assert string.contains(executed.data, "no assistant run waits for call")
   // The trace from the reminder goes back to the tool call.
   let assert Ok(lines) =
     trace.command(s, int.to_string(fired_id) <> "/homework/0")

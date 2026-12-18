@@ -9,6 +9,7 @@ import gleam/result
 import gleam/set.{type Set}
 import gleam/string
 import golem/primitive.{type Command}
+import golem/tools
 import tom
 
 pub type Manifest {
@@ -49,8 +50,11 @@ pub type Uses {
 }
 
 /// A tool that the plugin provides to the assistant, or a query that it exposes.
+/// `args` are name, JSON type and whether it is required. In `golem.toml` they
+/// are written `{ title = "string", due = "timestamp?" }`: a `?` marks an
+/// optional one, and `timestamp` is an RFC 3339 string.
 pub type Tool {
-  Tool(name: String, description: String, args: String)
+  Tool(name: String, description: String, args: List(#(String, String, Bool)))
 }
 
 pub const conversation_plugin = "conversation"
@@ -169,11 +173,49 @@ fn tool(t: Dict(String, tom.Toml), key: String) -> Result(Tool, String) {
   )
   use <- check(valid_name(name), key <> ": bad name " <> name)
   let description = tom.get_string(t, ["description"]) |> result.unwrap("")
-  let args = case dict.get(t, "args") {
-    Ok(args) -> string.inspect(args)
-    Error(_) -> "{}"
-  }
+  use args <- result.try(case dict.get(t, "args") {
+    Error(Nil) -> Ok([])
+    Ok(tom.Table(args)) | Ok(tom.InlineTable(args)) ->
+      dict.to_list(args)
+      |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+      |> list.try_map(fn(pair) {
+        case pair.1 {
+          tom.String(kind) -> arg(pair.0, kind)
+          _ ->
+            Error(key <> "." <> name <> ".args." <> pair.0 <> ": not a string")
+        }
+      })
+    Ok(_) -> Error(key <> "." <> name <> ".args must be a table")
+  })
   Ok(Tool(name:, description:, args:))
+}
+
+fn arg(name: String, kind: String) -> Result(#(String, String, Bool), String) {
+  let #(kind, required) = case string.ends_with(kind, "?") {
+    True -> #(string.drop_end(kind, 1), False)
+    False -> #(kind, True)
+  }
+  case kind {
+    "string" | "number" | "integer" | "boolean" | "object" | "array" ->
+      Ok(#(name, kind, required))
+    "timestamp" -> Ok(#(name, "string", required))
+    _ -> Error("argument " <> name <> " has an unknown type " <> kind)
+  }
+}
+
+/// The labels of what a plugin says or answers: `#(private, untrusted)`.
+/// A plugin that uses a tool which turns a label on, or that receives a
+/// feed, carries that label in its tool replies, queries and notices.
+pub fn labels(manifest: Manifest) -> #(Bool, Bool) {
+  let from_tools =
+    set.to_list(manifest.uses.tools)
+    |> list.fold(#(False, False), fn(acc, id) {
+      case tools.find(id) {
+        Ok(t) -> #(acc.0 || t.opens_private, acc.1 || t.opens_untrusted)
+        Error(Nil) -> acc
+      }
+    })
+  #(from_tools.0, from_tools.1 || !set.is_empty(manifest.feeds))
 }
 
 pub fn provides_tool(manifest: Manifest, tool: String) -> Bool {

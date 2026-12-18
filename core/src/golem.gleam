@@ -21,6 +21,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import golem/cards
 import golem/config
 import golem/core
 import golem/http
@@ -155,6 +156,7 @@ fn dev(
   })
   io.println(config.describe(settings))
   use c <- result.try(core.start_with(db, settings))
+  io.println("tool server on 127.0.0.1:" <> int.to_string(core.tool_port(c)))
   // Only the process that makes a Subject can receive on it, so the printer
   // makes its own and hands it to the core.
   process.spawn(fn() {
@@ -193,7 +195,7 @@ fn dev(
     None -> Ok(Nil)
   })
   io.println(
-    "Type a message for the main conversation. Commands: :log, :trace ID, :replay PLUGIN, :plugins, :quit",
+    "Type a message for the main conversation. Commands: :cards, :answer ID CHOICE, :held, :log, :trace ID, :replay PLUGIN, :plugins, :quit",
   )
   repl(c, db)
   core.stop(c)
@@ -219,10 +221,11 @@ fn print_notices(notices: process.Subject(core.Notice)) -> Nil {
         // A trap's backtrace is long; the log keeps all of it.
         <> first_line(reason),
       )
-    core.Waiting(command:, summary:, ..) ->
-      io.println("? waiting for you: " <> command <> " " <> summary)
-    core.Uncertain(command:, summary:, ..) ->
-      io.println("? not sure whether this ran: " <> command <> " " <> summary)
+    core.CardWaiting(card:, hash:) ->
+      io.println(
+        "? " <> cards.to_text(card, hash) <> "\n  answer with :answer ID CHOICE",
+      )
+    core.PushFailed(reason:) -> io.println("! push failed: " <> reason)
     core.Streamed(text:, ..) -> io.print(text)
     core.RunFinished(command:, conversation:, result:) ->
       case conversation, result {
@@ -258,6 +261,35 @@ fn repl(c: core.Core, db: String) -> Nil {
             ":log" -> {
               let _ = log(db, 0)
               Nil
+            }
+            ":cards" -> {
+              case core.open_cards(c) {
+                [] -> io.println("no cards wait for you")
+                open ->
+                  list.each(open, fn(pair) {
+                    io.println("? " <> cards.to_text(pair.0, pair.1))
+                  })
+              }
+            }
+            ":held" ->
+              list.each(core.take_held(c), fn(h) {
+                io.println("golem (held, " <> h.0 <> ")> " <> h.1)
+              })
+            ":answer " <> rest -> {
+              let #(id, choice) =
+                string.split_once(string.trim(rest), " ")
+                |> result.unwrap(#(string.trim(rest), ""))
+              // The shell shows the card before you answer, so it answers
+              // the card as it is now.
+              let hash =
+                core.open_cards(c)
+                |> list.find(fn(pair) { { pair.0 }.id == id })
+                |> result.map(fn(pair) { pair.1 })
+                |> result.unwrap("")
+              case core.answer(c, id, string.trim(choice), hash) {
+                Ok(Nil) -> io.println("answered " <> id)
+                Error(e) -> io.println("! " <> e)
+              }
             }
             ":plugins" -> {
               let _ = with_store(db, fn(s) { Ok(list_plugins(s)) })

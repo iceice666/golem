@@ -8,6 +8,11 @@
 #
 # The prompt can steer it: SLEEP waits 2 seconds, FAIL reports an error,
 # BADSCHEMA returns structured output that does not match the schema.
+#
+# In a RunAgent it reaches the tool server from --mcp-config:
+#   TOOLS                      writes the tools/list answer to tools-N.txt
+#   CALL <name> k=v k=v ...    calls a tool (values have no spaces); the
+#                              answer goes to call-N-K.txt
 
 set -eu
 dir="${FAKE_DIR:?FAKE_DIR is not set}"
@@ -20,6 +25,7 @@ json_mode=no
 schema=no
 session=""
 resume=""
+mcp=""
 prev=""
 for a in "$@"; do
   case "$prev" in
@@ -27,9 +33,18 @@ for a in "$@"; do
     --json-schema) schema=yes ;;
     --session-id) session="$a" ;;
     --resume) resume="$a" ;;
+    --mcp-config) mcp="$a" ;;
   esac
   prev="$a"
 done
+
+rpc() {
+  # $1 is the JSON-RPC body; prints the answer.
+  url=$(printf '%s' "$mcp" | sed 's/.*"url":"\([^"]*\)".*/\1/')
+  token=$(printf '%s' "$mcp" | sed 's/.*"Bearer \([^"]*\)".*/\1/')
+  curl -s -X POST "$url" -H "authorization: Bearer $token" \
+    -H 'content-type: application/json' -d "$1"
+}
 
 if grep -q SLEEP "$dir/prompt-$n.txt"; then sleep 2; fi
 
@@ -58,6 +73,21 @@ if [ -n "$resume" ]; then
   session="$resume"
 fi
 touch "$dir/sessions/$session"
+
+if [ -n "$mcp" ]; then
+  if grep -q TOOLS "$dir/prompt-$n.txt"; then
+    rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' > "$dir/tools-$n.txt"
+  fi
+  k=0
+  grep -o 'CALL [^<]*' "$dir/prompt-$n.txt" | while read -r _ name rest; do
+    k=$((k + 1))
+    args=""
+    for pair in $rest; do
+      args="$args${args:+,}\"${pair%%=*}\":\"${pair#*=}\""
+    done
+    rpc "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{$args}}}" > "$dir/call-$n-$k.txt"
+  done
+fi
 
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake","tools":["Read"],"mcp_servers":[]}\n' "$session"
 if grep -q FAIL "$dir/prompt-$n.txt"; then

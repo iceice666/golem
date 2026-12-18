@@ -16,8 +16,23 @@
 ////     CLAUDE_CONFIG_DIR = "/var/lib/golem-agent/claude"
 ////
 ////     [http]                       # leave out to run without HTTP
-////     port = 8740
+////     port = 8740                  # POST /share and the cards page
 ////     token = "..."                # required; sent as a Bearer token
+////
+////     [tools]                      # the tool server; always on
+////     port = 8741                  # 0 picks a free port
+////     call_timeout_s = 60          # how long a plugin has to Reply
+////
+////     [push]                       # leave out to push nothing
+////     url = "https://ntfy.example.org/golem"   # the ntfy topic
+////     token = ""                   # optional access token
+////     click = ""                   # optional: the cards page, for a link
+////
+////     [gate]
+////     proactive_per_day = 10       # FromSystem Tells shown per day
+////
+////     [dev]
+////     test_tools = false           # turn on test.read/test.write/test.send
 
 import gleam/dict
 import gleam/int
@@ -29,7 +44,22 @@ import simplifile
 import tom
 
 pub type Config {
-  Config(backend: Backend, http: Option(Http))
+  Config(
+    backend: Backend,
+    http: Option(Http),
+    tools: ToolServer,
+    push: Option(Push),
+    proactive_per_day: Int,
+    test_tools: Bool,
+  )
+}
+
+pub type ToolServer {
+  ToolServer(port: Int, call_timeout_ms: Int)
+}
+
+pub type Push {
+  Push(url: String, token: String, click: String)
 }
 
 pub type Backend {
@@ -62,6 +92,10 @@ pub fn default() -> Config {
       infer_timeout_ms: 180_000,
     ),
     http: None,
+    tools: ToolServer(port: 8741, call_timeout_ms: 60_000),
+    push: None,
+    proactive_per_day: 10,
+    test_tools: False,
   )
 }
 
@@ -135,7 +169,35 @@ pub fn parse(text: String) -> Result(Config, String) {
       }
     }
   })
+  use tool_port <- result.try(integer(["tools", "port"], 8741))
+  use call_s <- result.try(integer(["tools", "call_timeout_s"], 60))
+  use push <- result.try(case tom.get_table(doc, ["push"]) {
+    Error(tom.NotFound(_)) -> Ok(None)
+    Error(e) -> Error(bad(["push"], e))
+    Ok(_) -> {
+      use url <- result.try(string(["push", "url"], ""))
+      use token <- result.try(string(["push", "token"], ""))
+      use click <- result.try(string(["push", "click"], ""))
+      case
+        string.starts_with(url, "https://")
+        || string.starts_with(url, "http://")
+      {
+        True -> Ok(Some(Push(url:, token:, click:)))
+        False -> Error("push.url must be an http or https address")
+      }
+    }
+  })
+  use proactive_per_day <- result.try(integer(["gate", "proactive_per_day"], 10))
+  use test_tools <- result.try(case tom.get_bool(doc, ["dev", "test_tools"]) {
+    Ok(b) -> Ok(b)
+    Error(tom.NotFound(_)) -> Ok(False)
+    Error(e) -> Error(bad(["dev", "test_tools"], e))
+  })
   Ok(Config(
+    tools: ToolServer(port: tool_port, call_timeout_ms: call_s * 1000),
+    push:,
+    proactive_per_day:,
+    test_tools:,
     backend: Backend(
       claude:,
       runner:,
@@ -171,5 +233,13 @@ pub fn describe(config: Config) -> String {
   <> case config.http {
     Some(h) -> ", http on 127.0.0.1:" <> int.to_string(h.port)
     None -> ""
+  }
+  <> case config.push {
+    Some(_) -> ", push on"
+    None -> ""
+  }
+  <> case config.test_tools {
+    True -> ", test tools on"
+    False -> ""
   }
 }

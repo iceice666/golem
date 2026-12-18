@@ -8,6 +8,9 @@
 ////   timers and history simple.
 //// - `sessions` maps a session name to the backend's session id and the run
 ////   labels that carry over. The backend session is only a cache.
+//// - `cards` holds what each card showed the user, its hash, and the answer.
+//// - `held` holds proactive messages over the daily limit, until the user
+////   opens the conversation; `proactive` counts them per day.
 ////
 //// Only the core process writes, so writes never interleave.
 
@@ -104,6 +107,24 @@ CREATE TABLE IF NOT EXISTS sessions (
   untrusted INTEGER NOT NULL,
   sent_upto INTEGER NOT NULL,
   sent_anchor INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cards (
+  id TEXT PRIMARY KEY,
+  plugin TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  content TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  answer TEXT,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS held (
+  command TEXT PRIMARY KEY,
+  conversation TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS proactive (
+  day TEXT PRIMARY KEY,
+  n INTEGER NOT NULL
 );
 "
 
@@ -728,21 +749,21 @@ pub fn sent_to(store: Store, event: Int, plugin: String) -> Bool {
   != []
 }
 
-/// The labels of a run (`RunAgent` or `Infer`), from its first `AgentStep`.
+/// The labels of a run (`RunAgent` or `Infer`): its first `AgentStep` gives
+/// the labels it started with, and later `labels` steps turn more on.
 /// `#(private, untrusted)`. A run that has no record counts as both.
 pub fn run_labels(store: Store, command: String) -> #(Bool, Bool) {
-  let labels =
+  let steps =
     query(
       store,
-      "SELECT data FROM log WHERE command = ? AND kind = 'AgentStep' ORDER BY seq LIMIT 1",
+      "SELECT data FROM log WHERE command = ? AND kind = 'AgentStep' ORDER BY seq",
       [sqlight.text(command)],
       {
         use data <- decode.field(0, decode.string)
         decode.success(data)
       },
     )
-    |> list.first
-    |> result.try(fn(data) {
+    |> list.filter_map(fn(data) {
       json.parse(data, {
         use private <- decode.subfield(["data", "private"], decode.bool)
         use untrusted <- decode.subfield(["data", "untrusted"], decode.bool)
@@ -750,7 +771,27 @@ pub fn run_labels(store: Store, command: String) -> #(Bool, Bool) {
       })
       |> result.replace_error(Nil)
     })
-  result.unwrap(labels, #(True, True))
+  case steps {
+    [] -> #(True, True)
+    _ ->
+      list.fold(steps, #(False, False), fn(acc, s) {
+        #(acc.0 || s.0, acc.1 || s.1)
+      })
+  }
+}
+
+/// What the user typed in a conversation, oldest first. Shared content is
+/// not in it: the user did not write it.
+pub fn user_texts(store: Store, conversation: String) -> List(String) {
+  conversation_items(store, conversation)
+  |> list.filter(fn(item) { item.kind == UserItem })
+  |> list.filter_map(fn(item) {
+    case event(store, item.seq) {
+      Ok(primitive.Event(body: primitive.UserMessage(text:, ..), ..)) ->
+        Ok(text)
+      _ -> Error(Nil)
+    }
+  })
 }
 
 // --------------------------------------------------------------- sessions
@@ -818,6 +859,140 @@ pub fn put_session(store: Store, session: Session) -> Nil {
       sqlight.int(session.sent_anchor),
     ],
   )
+}
+
+// ------------------------------------------------------------------ cards
+
+pub type StoredCard {
+  StoredCard(
+    id: String,
+    plugin: String,
+    kind: String,
+    /// What the card showed, as JSON.
+    content: String,
+    hash: String,
+    answer: Option(String),
+  )
+}
+
+pub fn put_card(store: Store, card: StoredCard) -> Nil {
+  exec(
+    store,
+    "INSERT OR IGNORE INTO cards (id, plugin, kind, content, hash, answer, at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+    [
+      sqlight.text(card.id),
+      sqlight.text(card.plugin),
+      sqlight.text(card.kind),
+      sqlight.text(card.content),
+      sqlight.text(card.hash),
+      sqlight.text(now()),
+    ],
+  )
+}
+
+fn card_decoder() {
+  use id <- decode.field(0, decode.string)
+  use plugin <- decode.field(1, decode.string)
+  use kind <- decode.field(2, decode.string)
+  use content <- decode.field(3, decode.string)
+  use hash <- decode.field(4, decode.string)
+  use answer <- decode.field(5, decode.optional(decode.string))
+  decode.success(StoredCard(id:, plugin:, kind:, content:, hash:, answer:))
+}
+
+pub fn card(store: Store, id: String) -> Result(StoredCard, Nil) {
+  query(
+    store,
+    "SELECT id, plugin, kind, content, hash, answer FROM cards WHERE id = ?",
+    [sqlight.text(id)],
+    card_decoder(),
+  )
+  |> list.first
+}
+
+/// Cards that wait for an answer, oldest first.
+pub fn open_cards(store: Store) -> List(StoredCard) {
+  query(
+    store,
+    "SELECT id, plugin, kind, content, hash, answer FROM cards WHERE answer IS NULL ORDER BY at, id",
+    [],
+    card_decoder(),
+  )
+}
+
+pub fn answer_card(store: Store, id: String, answer: String) -> Nil {
+  exec(store, "UPDATE cards SET answer = ? WHERE id = ?", [
+    sqlight.text(answer),
+    sqlight.text(id),
+  ])
+}
+
+// ---------------------------------------------------- proactive messages
+
+/// Count one proactive message on `day`; returns the count with it.
+pub fn count_proactive(store: Store, day: String) -> Int {
+  exec(
+    store,
+    "INSERT INTO proactive (day, n) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET n = n + 1",
+    [sqlight.text(day)],
+  )
+  let assert [n] =
+    query(store, "SELECT n FROM proactive WHERE day = ?", [sqlight.text(day)], {
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+  n
+}
+
+pub fn hold(store: Store, command: String, conversation: String, text: String) {
+  exec(
+    store,
+    "INSERT OR IGNORE INTO held (command, conversation, text) VALUES (?, ?, ?)",
+    [sqlight.text(command), sqlight.text(conversation), sqlight.text(text)],
+  )
+}
+
+/// All held messages, oldest first, as `#(command, conversation, text)`.
+pub fn held(store: Store) -> List(#(String, String, String)) {
+  query(
+    store,
+    "SELECT command, conversation, text FROM held ORDER BY rowid",
+    [],
+    {
+      use command <- decode.field(0, decode.string)
+      use c <- decode.field(1, decode.string)
+      use text <- decode.field(2, decode.string)
+      decode.success(#(command, c, text))
+    },
+  )
+}
+
+pub fn release_one(store: Store, command: String) -> Nil {
+  exec(store, "DELETE FROM held WHERE command = ?", [sqlight.text(command)])
+}
+
+/// Take the held messages of a conversation (all of them, for ""), oldest
+/// first. They are removed.
+pub fn release_held(
+  store: Store,
+  conversation: String,
+) -> List(#(String, String, String)) {
+  let rows =
+    query(
+      store,
+      "SELECT command, conversation, text FROM held WHERE ? = '' OR conversation = ? ORDER BY rowid",
+      [sqlight.text(conversation), sqlight.text(conversation)],
+      {
+        use command <- decode.field(0, decode.string)
+        use c <- decode.field(1, decode.string)
+        use text <- decode.field(2, decode.string)
+        decode.success(#(command, c, text))
+      },
+    )
+  list.each(rows, fn(row) {
+    exec(store, "DELETE FROM held WHERE command = ?", [sqlight.text(row.0)])
+  })
+  rows
 }
 
 pub fn count(store: Store, table: String) -> Int {

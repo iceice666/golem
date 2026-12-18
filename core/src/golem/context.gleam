@@ -17,6 +17,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/set.{type Set}
 import gleam/string
+import golem/manifest
 import golem/primitive.{
   type ContextItem, type Event, type EventBody, CommandDone, EventContent,
   FeedItem, History, Instruction, Memory, UserMessage,
@@ -219,11 +220,24 @@ fn command_labels(store: Store, command: String) -> #(Bool, Bool) {
           }
         primitive.RunAgent(..) | primitive.Infer(..) ->
           store.run_labels(store, command)
-        // A query's result carries the read plugin's labels; queries of
-        // plugins that use private or untrusted tools come later.
+        // A query's result carries the read plugin's labels.
+        primitive.Query(plugin:, ..) -> plugin_labels(store, plugin)
         _ -> #(False, False)
       }
     Error(Nil) -> #(False, False)
+  }
+}
+
+fn plugin_labels(store: Store, plugin: String) -> #(Bool, Bool) {
+  case store.plugin(store, plugin) {
+    Ok(row) ->
+      case manifest.parse(row.manifest) {
+        Ok(m) -> manifest.labels(m)
+        // A declaration that cannot be read counts as both.
+        Error(_) -> #(True, True)
+      }
+    // Nor do we know what a plugin that is gone read.
+    Error(Nil) -> #(True, True)
   }
 }
 
@@ -336,10 +350,18 @@ fn item_pieces(store: Store, item: store.ConversationItem) -> List(Piece) {
       }
     store.TellItem ->
       case store.command(store, item.ref) {
-        Ok(store.QueuedCommand(plugin:, command: primitive.Tell(text:, ..), ..)) -> [
-          // A plugin's notice, not the assistant's words.
-          piece("history", Some("notice"), ToldBy(plugin), item.ref, text),
-        ]
+        Ok(store.QueuedCommand(plugin:, command: primitive.Tell(text:, ..), ..)) -> {
+          // A plugin's notice, not the assistant's words. It carries the
+          // plugin's labels: a notice can quote what the plugin read.
+          let #(private, untrusted) = plugin_labels(store, plugin)
+          [
+            Piece(
+              ..piece("history", Some("notice"), ToldBy(plugin), item.ref, text),
+              private:,
+              untrusted:,
+            ),
+          ]
+        }
         _ -> []
       }
   }
@@ -391,13 +413,31 @@ fn event_pieces(
             role,
             FromEvent(primitive.event_name(body)),
             ref,
-            body_text(body),
+            what_it_answers(store, body) <> body_text(body),
           ),
           private:,
           untrusted:,
         ),
       ]
     }
+  }
+}
+
+/// For the result of a tool, which tool it was and with what: a run that
+/// continues after the user approved a tool must know what the result is of.
+fn what_it_answers(store: Store, body: EventBody) -> String {
+  case body {
+    CommandDone(command:, ..) ->
+      case store.command(store, command) {
+        Ok(store.QueuedCommand(command: primitive.UseTool(tool:, args:), ..)) ->
+          "The tool "
+          <> tool
+          <> " with "
+          <> value.to_string(args)
+          <> " returned: "
+        _ -> ""
+      }
+    _ -> ""
   }
 }
 
