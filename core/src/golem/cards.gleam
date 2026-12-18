@@ -7,6 +7,7 @@
 //// | `unsure`  | the core restarted while an `External` tool ran | redo it, or not        |
 //// | `change`  | a proposed plugin version passed the checks | it is loaded, or not       |
 //// | `resend`  | a plugin was rolled back                   | events go to it again, or not |
+//// | `memory`  | a memory entry needs the user's word       | it becomes active, or not   |
 ////
 //// A card keeps exactly what it showed, and the hash of that. An answer must
 //// carry the hash: the user approves what they saw, and nothing else.
@@ -25,6 +26,7 @@ pub type Kind {
   Unsure
   Change
   Resend
+  Memory
 }
 
 pub type Card {
@@ -54,6 +56,10 @@ pub const resend = "重送"
 
 pub const no_resend = "不要重送"
 
+pub const keep = "記下"
+
+pub const drop = "不要"
+
 pub fn kind_name(kind: Kind) -> String {
   case kind {
     Ask -> "ask"
@@ -61,6 +67,7 @@ pub fn kind_name(kind: Kind) -> String {
     Unsure -> "unsure"
     Change -> "change"
     Resend -> "resend"
+    Memory -> "memory"
   }
 }
 
@@ -71,6 +78,7 @@ fn kind_from(name: String) -> Result(Kind, Nil) {
     "unsure" -> Ok(Unsure)
     "change" -> Ok(Change)
     "resend" -> Ok(Resend)
+    "memory" -> Ok(Memory)
     _ -> Error(Nil)
   }
 }
@@ -81,30 +89,42 @@ pub type Source {
   /// The value is in what the user typed in the conversation, as it is.
   /// Shared content does not count.
   YouTyped
-  /// Anything else: read content, or the assistant's own words. Memory (step
-  /// 5) adds "confirmed in memory".
+  /// The value is an address that the user confirmed in memory. It only
+  /// shows on the card: the gate does not read memory.
+  InMemory
+  /// Anything else: read content, or the assistant's own words.
   Unknown
 }
 
 pub fn source_name(source: Source) -> String {
   case source {
     YouTyped -> "你打的"
+    InMemory -> "記憶裡確認過的"
     Unknown -> "來源不明"
   }
 }
 
 /// The value must be one whole word of what the user typed (or all of it):
 /// `bob@x.co` does not count as typed because the user typed `bob@x.com`.
-pub fn source_of(text: String, user_texts: List(String)) -> Source {
+pub fn source_of(
+  text: String,
+  user_texts: List(String),
+  confirmed: List(String),
+) -> Source {
   let text = string.trim(text)
+  let lower = string.lowercase(text)
   let typed =
     text != ""
     && list.any(user_texts, fn(typed) {
       string.trim(typed) == text || list.contains(words(typed), text)
     })
-  case typed {
-    True -> YouTyped
-    False -> Unknown
+  case
+    typed,
+    list.any(confirmed, fn(a) { string.lowercase(string.trim(a)) == lower })
+  {
+    True, _ -> YouTyped
+    False, True if text != "" -> InMemory
+    _, _ -> Unknown
   }
 }
 
@@ -136,6 +156,7 @@ pub fn approval(
   args: Value,
   key_args: List(String),
   user_texts: List(String),
+  confirmed: List(String),
   untrusted: Bool,
 ) -> Card {
   let sources =
@@ -148,7 +169,10 @@ pub fn approval(
       value.Object([
         #("arg", value.String(name)),
         #("value", value.String(shown)),
-        #("source", value.String(source_name(source_of(shown, user_texts)))),
+        #(
+          "source",
+          value.String(source_name(source_of(shown, user_texts, confirmed))),
+        ),
       ])
     })
   Card(
@@ -253,6 +277,7 @@ pub fn push_line(card: Card) -> String {
     Unsure -> card.title
     Change -> card.title <> "，等你批准"
     Resend -> card.title
+    Memory -> card.title
   }
 }
 
@@ -409,7 +434,7 @@ pub fn login_page(error: Option(String)) -> String {
   )
 }
 
-fn shell(title: String, body: String) -> String {
+pub fn shell(title: String, body: String) -> String {
   "<!doctype html><html lang=zh-Hant><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>"
   <> escape(title)
   <> "</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:1rem auto;padding:0 1rem}section{border:1px solid #ccc;border-radius:8px;padding:.5rem 1rem;margin:1rem 0}pre{white-space:pre-wrap;background:#f4f4f4;padding:.5rem}.meta{color:#666;font-size:.85rem}.error{color:#b00}.body,.live{white-space:pre-wrap}.live{background:#eef6ff;padding:.5rem}button{font-size:1rem;margin:.25rem}</style></head><body><h1>Golem</h1>"
@@ -417,7 +442,7 @@ fn shell(title: String, body: String) -> String {
   <> "</body></html>"
 }
 
-fn hidden(name: String, v: String) -> String {
+pub fn hidden(name: String, v: String) -> String {
   "<input type=hidden name=" <> name <> " value=\"" <> escape(v) <> "\">"
 }
 

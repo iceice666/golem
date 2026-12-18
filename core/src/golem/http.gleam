@@ -8,6 +8,8 @@
 //// | `POST /answer` | form `card`, `choice`, `hash`; answers one card       |
 //// | `POST /seen`   | the held messages were read; they are no longer held  |
 //// | `POST /share`  | see below                                            |
+//// | `GET /memory`  | the memory page                                      |
+//// | `POST /memory/<what>` | the user's own change to memory (takes effect) |
 ////
 //// The page has no script, escapes every text, and sends a CSP that loads
 //// nothing from anywhere. A POST with an `Origin` from another site is
@@ -45,6 +47,8 @@ import gleam/uri
 import golem/cards
 import golem/config
 import golem/core
+import golem/memory
+import golem/memory_page
 import golem/primitive
 import mist
 
@@ -160,8 +164,64 @@ fn page_route(
             Error(e) -> cards_page(c, Some(e), 409)
           }
       }
+    http.Get, ["memory"] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True -> memory_page(c, None, 200)
+      }
+    http.Post, ["memory", what] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True -> {
+          let f = field(form, _)
+          let lines = string.split(f("lines"), "\n")
+          let edit = case what {
+            "subject" -> Ok(memory.AddSubject(f("kind"), f("name")))
+            "add" ->
+              Ok(memory.AddEntry(
+                f("subject"),
+                f("kind"),
+                f("text"),
+                f("to"),
+                f("until"),
+              ))
+            "edit" -> Ok(memory.EditEntry(f("id"), f("text")))
+            "remove" -> Ok(memory.RemoveEntry(f("id")))
+            "merge" ->
+              Ok(memory.Merge(
+                form
+                  |> list.filter(fn(p) { p.0 == "ids" })
+                  |> list.map(fn(p) { p.1 }),
+                f("text"),
+              ))
+            "addresses" -> Ok(memory.SetAddresses(f("subject"), lines))
+            "aliases" -> Ok(memory.SetAliases(f("subject"), lines))
+            "unarchive" -> Ok(memory.Unarchive(f("subject")))
+            _ -> Error(Nil)
+          }
+          case edit {
+            Error(Nil) -> answer(404, "not found")
+            Ok(edit) ->
+              case core.edit_memory(c, edit) {
+                Ok(Nil) ->
+                  response.new(303)
+                  |> response.set_header("location", "/memory")
+                  |> response.set_body("")
+                Error(e) -> memory_page(c, Some(e), 409)
+              }
+          }
+        }
+      }
     _, _ -> answer(404, "not found")
   }
+}
+
+fn memory_page(
+  c: core.Core,
+  error: Option(String),
+  status: Int,
+) -> Response(String) {
+  html(status, memory_page.page(core.memory_shown(c), error))
 }
 
 const cookie_name = "golem_token"

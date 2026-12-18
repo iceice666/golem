@@ -44,6 +44,11 @@
 ////     sandbox = "sandbox-exec"     # macOS default; "none" has no isolation
 ////     timeout_s = 300
 ////
+////     [gmail]                      # gmail.read; `gleam run -- gmail-login`
+////     client_file = ""             # the Google OAuth client (Desktop) JSON
+////     token_file = "/home/me/golem-gmail.json"  # by gmail-login, 0600;
+////                                  # default: $HOME/.config/golem/gmail-token.json
+////
 ////     [dev]
 ////     test_tools = false           # turn on test.read/test.write/test.send
 
@@ -66,6 +71,30 @@ pub type Config {
     test_tools: Bool,
     repo: String,
     build: Build,
+    gmail: Gmail,
+  )
+}
+
+/// Gmail, read-only. The addresses can be changed for tests.
+pub type Gmail {
+  Gmail(
+    client_file: String,
+    token_file: String,
+    api: String,
+    token_url: String,
+    auth_url: String,
+    timeout_ms: Int,
+  )
+}
+
+pub fn default_gmail() -> Gmail {
+  Gmail(
+    client_file: "",
+    token_file: home() <> "/.config/golem/gmail-token.json",
+    api: "https://gmail.googleapis.com",
+    token_url: "https://oauth2.googleapis.com/token",
+    auth_url: "https://accounts.google.com/o/oauth2/v2/auth",
+    timeout_ms: 20_000,
   )
 }
 
@@ -126,6 +155,7 @@ pub fn default() -> Config {
     test_tools: False,
     repo: "golem-plugins.git",
     build: default_build(),
+    gmail: default_gmail(),
   )
 }
 
@@ -252,7 +282,11 @@ pub fn parse(text: String) -> Result(Config, String) {
   use sdk <- result.try(string(["build", "sdk"], b.sdk))
   use sandbox <- result.try(string(["build", "sandbox"], b.sandbox))
   use build_s <- result.try(integer(["build", "timeout_s"], 300))
+  let g = default_gmail()
+  use client_file <- result.try(string(["gmail", "client_file"], g.client_file))
+  use token_file <- result.try(string(["gmail", "token_file"], g.token_file))
   Ok(Config(
+    gmail: Gmail(..g, client_file:, token_file:),
     repo:,
     build: Build(
       cargo:,

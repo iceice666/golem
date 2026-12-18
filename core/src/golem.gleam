@@ -2,6 +2,7 @@
 ////
 ////     gleam run -- dev [--db PATH] [--config PATH] [--reinstall] [PLUGIN_DIR ...]
 ////     gleam run -- vendor [--config PATH]
+////     gleam run -- gmail-login [--config PATH]
 ////     gleam run -- log [--db PATH] [--after SEQ]
 ////     gleam run -- trace [--db PATH] COMMAND_ID
 ////     gleam run -- replay [--db PATH] PLUGIN
@@ -31,6 +32,7 @@ import golem/build
 import golem/cards
 import golem/config
 import golem/core
+import golem/gmail
 import golem/http
 import golem/manifest
 import golem/primitive
@@ -51,6 +53,17 @@ pub fn main() -> Nil {
       io.println("vendored the allowed crates in " <> dir)
       Ok(Nil)
     }
+    ["gmail-login"] -> {
+      use settings <- result.try(load_config(config_path))
+      io.println(
+        "Open this address in a browser, sign in, and allow read-only access to Gmail:",
+      )
+      use _ <- result.try(
+        gmail.login(settings.gmail, fn(url) { io.println("\n" <> url <> "\n") }),
+      )
+      io.println("logged in; the token is in " <> settings.gmail.token_file)
+      Ok(Nil)
+    }
     ["log"] -> log(db, 0)
     ["log", "--after", seq] -> log(db, int.parse(seq) |> result.unwrap(0))
     ["trace", id] ->
@@ -69,6 +82,7 @@ const usage =
   "usage:
   gleam run -- dev [--db PATH] [--config PATH] [--reinstall] [PLUGIN_DIR ...]
   gleam run -- vendor [--config PATH]
+  gleam run -- gmail-login [--config PATH]
   gleam run -- log [--db PATH] [--after SEQ]
   gleam run -- trace [--db PATH] COMMAND_ID
   gleam run -- replay [--db PATH] PLUGIN
@@ -242,7 +256,7 @@ fn dev(
     None -> Ok(Nil)
   })
   io.println(
-    "Type a message for the main conversation. Commands: :cards, :answer ID CHOICE, :held, :log, :trace ID, :replay PLUGIN, :plugins, :rollback PLUGIN, :quit",
+    "Type a message for the main conversation. Commands: :cards, :answer ID CHOICE, :held, :log, :trace ID, :replay PLUGIN, :plugins, :rollback PLUGIN, :memory [SUBJECT], :quit",
   )
   repl(c, db)
   core.stop(c)
@@ -348,6 +362,11 @@ fn repl(c: core.Core, db: String) -> Nil {
             ":rollback " <> name ->
               case core.roll_back(c, string.trim(name), "") {
                 Ok(version) -> io.println("rolled back to " <> version)
+                Error(e) -> io.println("! " <> e)
+              }
+            ":memory" <> subject ->
+              case core.memory_view(c, string.trim(subject)) {
+                Ok(text) -> io.println(text)
                 Error(e) -> io.println("! " <> e)
               }
             ":plugins" -> {

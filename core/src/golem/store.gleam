@@ -147,6 +147,37 @@ CREATE TABLE IF NOT EXISTS trials (
 CREATE TABLE IF NOT EXISTS start_snapshots (
   id INTEGER PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS memory_subjects (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  aliases TEXT NOT NULL,
+  addresses TEXT NOT NULL,
+  archived INTEGER NOT NULL,
+  last_loaded TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_entries (
+  id TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  pointer TEXT NOT NULL,
+  text TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  refs TEXT NOT NULL,
+  since TEXT NOT NULL,
+  until TEXT NOT NULL,
+  links TEXT NOT NULL,
+  status TEXT NOT NULL,
+  contradicts INTEGER NOT NULL,
+  replaces TEXT NOT NULL,
+  by TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_memory (
+  session TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  PRIMARY KEY (session, ref)
+);
 "
 
 pub fn open(path: String) -> Result(Store, String) {
@@ -1305,4 +1336,321 @@ pub fn proposal_checking(store: Store) -> Bool {
 
 pub fn remove_plugin(store: Store, name: String) -> Nil {
   exec(store, "DELETE FROM plugins WHERE name = ?", [sqlight.text(name)])
+}
+
+// ------------------------------------------------------------------ memory
+
+/// A memory subject: the owner, a person or a project. `addresses` are the
+/// person's confirmed addresses; only the user sets them, on the memory page.
+pub type MemSubject {
+  MemSubject(
+    id: String,
+    /// owner, person, project
+    kind: String,
+    name: String,
+    aliases: List(String),
+    addresses: List(String),
+    archived: Bool,
+    last_loaded: String,
+  )
+}
+
+/// A memory entry. `memory.gleam` gives the strings their meaning.
+pub type MemEntry {
+  MemEntry(
+    id: String,
+    subject: String,
+    /// fact, preference, pointer
+    kind: String,
+    /// What a pointer points to; "" otherwise.
+    pointer: String,
+    text: String,
+    /// said, acted, extracted
+    origin: String,
+    /// Event ids (said, acted) or source names (extracted).
+    refs: List(String),
+    since: String,
+    /// A date (YYYY-MM-DD) after which it is not loaded; "" for none.
+    until: String,
+    links: List(String),
+    /// draft, active, removed, expired, refused
+    status: String,
+    /// Added beside an entry it contradicts (it could not replace it).
+    contradicts: Bool,
+    /// The entry it replaces when it becomes active; "".
+    replaces: String,
+    /// user, reviewer, assistant, plugin:<name>
+    by: String,
+    at: String,
+  )
+}
+
+fn strings(text: String) -> List(String) {
+  json.parse(text, decode.list(decode.string)) |> result.unwrap([])
+}
+
+fn strings_json(items: List(String)) -> String {
+  json.to_string(json.array(items, json.string))
+}
+
+fn subject_decoder() {
+  use id <- decode.field(0, decode.string)
+  use kind <- decode.field(1, decode.string)
+  use name <- decode.field(2, decode.string)
+  use aliases <- decode.field(3, decode.string)
+  use addresses <- decode.field(4, decode.string)
+  use archived <- decode.field(5, decode.int)
+  use last_loaded <- decode.field(6, decode.string)
+  decode.success(MemSubject(
+    id:,
+    kind:,
+    name:,
+    aliases: strings(aliases),
+    addresses: strings(addresses),
+    archived: archived != 0,
+    last_loaded:,
+  ))
+}
+
+const subject_columns =
+  "id, kind, name, aliases, addresses, archived, last_loaded"
+
+pub fn mem_subjects(store: Store) -> List(MemSubject) {
+  query(
+    store,
+    "SELECT " <> subject_columns <> " FROM memory_subjects ORDER BY kind, name",
+    [],
+    subject_decoder(),
+  )
+}
+
+pub fn mem_subject(store: Store, id: String) -> Result(MemSubject, Nil) {
+  query(
+    store,
+    "SELECT " <> subject_columns <> " FROM memory_subjects WHERE id = ?",
+    [sqlight.text(id)],
+    subject_decoder(),
+  )
+  |> list.first
+}
+
+pub fn put_mem_subject(store: Store, s: MemSubject) -> Nil {
+  exec(
+    store,
+    "INSERT INTO memory_subjects (id, kind, name, aliases, addresses, archived, last_loaded)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, name = excluded.name,
+       aliases = excluded.aliases, addresses = excluded.addresses,
+       archived = excluded.archived, last_loaded = excluded.last_loaded",
+    [
+      sqlight.text(s.id),
+      sqlight.text(s.kind),
+      sqlight.text(s.name),
+      sqlight.text(strings_json(s.aliases)),
+      sqlight.text(strings_json(s.addresses)),
+      sqlight.bool(s.archived),
+      sqlight.text(s.last_loaded),
+    ],
+  )
+}
+
+pub fn remove_mem_subject(store: Store, id: String) -> Nil {
+  exec(store, "DELETE FROM memory_subjects WHERE id = ?", [sqlight.text(id)])
+}
+
+/// A new subject id for a kind: `people/<n>` or `projects/<n>`.
+pub fn next_mem_subject_id(store: Store, prefix: String) -> String {
+  let n =
+    query(
+      store,
+      "SELECT COUNT(*) FROM memory_subjects WHERE id LIKE ?",
+      [sqlight.text(prefix <> "/%")],
+      {
+        use n <- decode.field(0, decode.int)
+        decode.success(n)
+      },
+    )
+  let start = case n {
+    [n] -> n + 1
+    _ -> 1
+  }
+  free_id(store, prefix, start)
+}
+
+fn free_id(store: Store, prefix: String, n: Int) -> String {
+  let id = prefix <> "/" <> int.to_string(n)
+  case mem_subject(store, id) {
+    Ok(_) -> free_id(store, prefix, n + 1)
+    Error(Nil) -> id
+  }
+}
+
+fn entry_decoder() {
+  use id <- decode.field(0, decode.string)
+  use subject <- decode.field(1, decode.string)
+  use kind <- decode.field(2, decode.string)
+  use pointer <- decode.field(3, decode.string)
+  use text <- decode.field(4, decode.string)
+  use origin <- decode.field(5, decode.string)
+  use refs <- decode.field(6, decode.string)
+  use since <- decode.field(7, decode.string)
+  use until <- decode.field(8, decode.string)
+  use links <- decode.field(9, decode.string)
+  use status <- decode.field(10, decode.string)
+  use contradicts <- decode.field(11, decode.int)
+  use replaces <- decode.field(12, decode.string)
+  use by <- decode.field(13, decode.string)
+  use at <- decode.field(14, decode.string)
+  decode.success(MemEntry(
+    id:,
+    subject:,
+    kind:,
+    pointer:,
+    text:,
+    origin:,
+    refs: strings(refs),
+    since:,
+    until:,
+    links: strings(links),
+    status:,
+    contradicts: contradicts != 0,
+    replaces:,
+    by:,
+    at:,
+  ))
+}
+
+const entry_columns =
+  "id, subject, kind, pointer, text, origin, refs, since, until, links, status, contradicts, replaces, by, at"
+
+/// The entries of a subject with one of these statuses, oldest first.
+pub fn mem_entries(
+  store: Store,
+  subject: String,
+  statuses: List(String),
+) -> List(MemEntry) {
+  query(
+    store,
+    "SELECT "
+      <> entry_columns
+      <> " FROM memory_entries WHERE subject = ? ORDER BY at, id",
+    [sqlight.text(subject)],
+    entry_decoder(),
+  )
+  |> list.filter(fn(e) { list.contains(statuses, e.status) })
+}
+
+pub fn mem_entries_with_status(store: Store, status: String) -> List(MemEntry) {
+  query(
+    store,
+    "SELECT "
+      <> entry_columns
+      <> " FROM memory_entries WHERE status = ? ORDER BY at, id",
+    [sqlight.text(status)],
+    entry_decoder(),
+  )
+}
+
+pub fn mem_entry(store: Store, id: String) -> Result(MemEntry, Nil) {
+  query(
+    store,
+    "SELECT " <> entry_columns <> " FROM memory_entries WHERE id = ?",
+    [sqlight.text(id)],
+    entry_decoder(),
+  )
+  |> list.first
+}
+
+pub fn put_mem_entry(store: Store, e: MemEntry) -> Nil {
+  exec(store, "INSERT INTO memory_entries (" <> entry_columns <> ")
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET status = excluded.status,
+       contradicts = excluded.contradicts, subject = excluded.subject", [
+    sqlight.text(e.id),
+    sqlight.text(e.subject),
+    sqlight.text(e.kind),
+    sqlight.text(e.pointer),
+    sqlight.text(e.text),
+    sqlight.text(e.origin),
+    sqlight.text(strings_json(e.refs)),
+    sqlight.text(e.since),
+    sqlight.text(e.until),
+    sqlight.text(strings_json(e.links)),
+    sqlight.text(e.status),
+    sqlight.bool(e.contradicts),
+    sqlight.text(e.replaces),
+    sqlight.text(e.by),
+    sqlight.text(e.at),
+  ])
+}
+
+pub fn next_mem_entry_id(store: Store) -> String {
+  let n =
+    query(store, "SELECT COUNT(*) FROM memory_entries", [], {
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+  case n {
+    [n] -> free_entry_id(store, n + 1)
+    _ -> free_entry_id(store, 1)
+  }
+}
+
+fn free_entry_id(store: Store, n: Int) -> String {
+  let id = "m" <> int.to_string(n)
+  case mem_entry(store, id) {
+    Ok(_) -> free_entry_id(store, n + 1)
+    Error(Nil) -> id
+  }
+}
+
+/// What a backend session was sent from memory: entry ids and index hashes.
+pub fn session_memory(store: Store, session: String) -> List(String) {
+  query(
+    store,
+    "SELECT ref FROM session_memory WHERE session = ?",
+    [sqlight.text(session)],
+    {
+      use r <- decode.field(0, decode.string)
+      decode.success(r)
+    },
+  )
+}
+
+pub fn add_session_memory(
+  store: Store,
+  session: String,
+  refs: List(String),
+) -> Nil {
+  list.each(refs, fn(r) {
+    exec(
+      store,
+      "INSERT OR IGNORE INTO session_memory (session, ref) VALUES (?, ?)",
+      [sqlight.text(session), sqlight.text(r)],
+    )
+  })
+}
+
+pub fn clear_session_memory(store: Store, session: String) -> Nil {
+  exec(store, "DELETE FROM session_memory WHERE session = ?", [
+    sqlight.text(session),
+  ])
+}
+
+/// The seq of the latest memory change: the version of memory.
+pub fn memory_version(store: Store) -> Int {
+  let n =
+    query(
+      store,
+      "SELECT COALESCE(MAX(seq), 0) FROM log WHERE kind = 'MemoryChanged'",
+      [],
+      {
+        use n <- decode.field(0, decode.int)
+        decode.success(n)
+      },
+    )
+  case n {
+    [n] -> n
+    _ -> 0
+  }
 }

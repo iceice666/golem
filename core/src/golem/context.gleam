@@ -18,6 +18,7 @@ import gleam/result
 import gleam/set.{type Set}
 import gleam/string
 import golem/manifest
+import golem/memory
 import golem/primitive.{
   type ContextItem, type Event, type EventBody, CommandDone, EventContent,
   FeedItem, History, Instruction, Memory, UserMessage,
@@ -40,6 +41,8 @@ pub type Source {
   ByAssistant
   /// A `Tell` that a plugin posted in the conversation.
   ToldBy(plugin: String)
+  /// An entry of Golem's memory (or its index).
+  FromMemory
   /// The content of an event of this kind.
   FromEvent(kind: String)
 }
@@ -52,6 +55,7 @@ pub fn source_name(source: Source) -> String {
     SharedByUser -> "SharedByUser"
     ByAssistant -> "ByAssistant"
     ToldBy(p) -> "ToldBy:" <> p
+    FromMemory -> "Memory"
     FromEvent(k) -> "Event:" <> k
   }
 }
@@ -88,6 +92,8 @@ pub type Resolved {
     dropped: Int,
     /// History stops before this anchor: the first input of the run.
     until: Option(Int),
+    /// What was chosen from memory, if the context asked for it.
+    memory: Option(memory.Selection),
   )
 }
 
@@ -102,7 +108,14 @@ pub type Since {
   /// Items logged after `after`, and items the last run left out (anchor at
   /// or after `anchor`, but not the last run's input itself). `plugin` and
   /// `session` name the session whose replies are left out.
-  After(after: Int, anchor: Int, plugin: String, session: String)
+  /// `memory_sent` is what the session was sent from memory before.
+  After(
+    after: Int,
+    anchor: Int,
+    plugin: String,
+    session: String,
+    memory_sent: List(String),
+  )
 }
 
 /// Build the context of one run. Fails if an `EventContent` names an event
@@ -146,9 +159,49 @@ pub fn resolve(
         _ -> Error(Nil)
       }
     })
-  // Memory comes in step 5. Until then `Memory` resolves to nothing, but the
-  // run is still marked private, as it will be once memory is there.
-  let memory: List(Piece) = []
+  // Memory: the index and the user's own subject always; other subjects
+  // by name (or by the plugin's list). A live session is sent only what it
+  // was not sent before.
+  let input_text =
+    list.filter_map(events, fn(event) {
+      case event.body {
+        UserMessage(text:, ..) -> Ok(text)
+        _ -> Error(Nil)
+      }
+    })
+    |> string.join("\n")
+  let selection =
+    list.find_map(items, fn(item) {
+      case item {
+        Memory(primitive.Auto) -> Ok(None)
+        Memory(primitive.Topics(t)) -> Ok(Some(t))
+        _ -> Error(Nil)
+      }
+    })
+    |> result.map(fn(topics) {
+      let sent = case since {
+        After(memory_sent:, ..) -> memory_sent
+        Everything -> []
+      }
+      memory.select(store, topics, input_text, sent)
+    })
+    |> option.from_result
+  let memory_pieces = case selection {
+    Some(sel) ->
+      list.map(sel.pieces, fn(p) {
+        Piece(
+          section: "memory",
+          role: None,
+          source: FromMemory,
+          ref: p.ref,
+          text: p.text,
+          private: True,
+          untrusted: False,
+        )
+      })
+    None -> []
+  }
+  let memory = memory_pieces
   let #(history, dropped) =
     items
     |> list.filter_map(fn(item) {
@@ -204,7 +257,16 @@ pub fn resolve(
         #("hash", json.string(store.hash(p.text))),
       ])
     })
-  Ok(Resolved(system:, prompt:, refs:, private:, untrusted:, dropped:, until:))
+  Ok(Resolved(
+    system:,
+    prompt:,
+    refs:,
+    private:,
+    untrusted:,
+    dropped:,
+    until:,
+    memory: selection,
+  ))
 }
 
 /// The labels that the result of a command carries: a core tool's labels, or
@@ -264,7 +326,7 @@ fn history(
       && before
       && case since {
         Everything -> True
-        After(after, anchor, plugin, session) -> {
+        After(after, anchor, plugin, session, ..) -> {
           let left_out =
             item.anchor > anchor
             || { item.anchor == anchor && item.kind != store.UserItem }
@@ -488,7 +550,7 @@ fn render(piece: Piece) -> String {
 }
 
 /// Keep a piece from closing its own tag, so the source marks stay true.
-fn escape(text: String) -> String {
+pub fn escape(text: String) -> String {
   text
   |> string.replace("&", "&amp;")
   |> string.replace("<", "&lt;")

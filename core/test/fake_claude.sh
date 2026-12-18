@@ -17,7 +17,9 @@
 #                              run's folder (`to` is relative to it)
 #
 # As the independent check of a plugin change (an Infer whose prompt has
-# "What the user typed"), it approves, unless the user typed DOUBT.
+# "What the user typed"), it approves, unless the user typed DOUBT. As the
+# 「記住」 reviewer (a line "The entry:"), it passes, unless WRONG. Picking
+# memory subjects (a line "The subjects:"), it picks the ids after PICK:.
 
 set -eu
 dir="${FAKE_DIR:?FAKE_DIR is not set}"
@@ -61,6 +63,17 @@ result() {
 if [ "$json_mode" = yes ]; then
   if grep -q BADSCHEMA "$dir/prompt-$n.txt"; then
     result "" false '{\"wrong\":1}' ',"structured_output":{"wrong":1}'
+  elif grep -q "^The entry:" "$dir/prompt-$n.txt"; then
+    # The 「記住」 reviewer: passes, unless the user typed WRONG.
+    if grep -q WRONG "$dir/prompt-$n.txt"; then
+      result "" false '{}' ',"structured_output":{"ok":false,"reason":"使用者沒有這樣說"}'
+    else
+      result "" false '{}' ',"structured_output":{"ok":true,"reason":"一樣"}'
+    fi
+  elif grep -q "^The subjects:" "$dir/prompt-$n.txt"; then
+    # Picking memory subjects: the ids after PICK: in the message.
+    ids=$(grep -o 'PICK:[^ <]*' "$dir/prompt-$n.txt" | sed 's/PICK:\(.*\)/"\1"/' | paste -sd, -)
+    result "" false '{}' ",\"structured_output\":{\"subjects\":[$ids]}"
   elif grep -q "What the user typed" "$dir/prompt-$n.txt"; then
     if grep -q DOUBT "$dir/prompt-$n.txt"; then
       result "" false '{}' ',"structured_output":{"does_what_was_asked":true,"does_only_that":false,"concerns":["它多做了一件事"]}'

@@ -83,12 +83,14 @@ fn as_is(text: String) -> String {
 
 /// The conversation plugin, allowed the core's test tools.
 fn with_test_tools(text: String) -> String {
-  text
-  |> string.replace("tools = []", "tools = [\"plugin.propose\"]")
-  |> string.replace(
-    "tools = [\"plugin.propose\"]",
-    "tools = [\"test.read\", \"test.write\", \"test.send\"]",
-  )
+  string.split(text, "\n")
+  |> list.map(fn(line) {
+    case string.starts_with(line, "tools = [") {
+      True -> "tools = [\"test.read\", \"test.write\", \"test.send\"]"
+      False -> line
+    }
+  })
+  |> string.join("\n")
 }
 
 fn start(name: String, plugins: List(#(String, fn(String) -> String))) -> Env {
@@ -287,6 +289,7 @@ pub fn sources_on_the_card_test() {
       value.Object([#("to", value.String("eve@example.com"))]),
       ["to"],
       ["send it to bob@example.com"],
+      [],
       True,
     )
   assert cards.to_text(shown, "h")
@@ -344,7 +347,7 @@ pub fn test_tools_are_off_by_default_test() {
       gate.NoRun,
       True,
     )
-  assert string.contains(reason, "step 5")
+  assert string.contains(reason, "step 9")
 }
 
 // -------------------------------------------- proactive messages and push
@@ -469,6 +472,7 @@ pub fn an_external_tool_cut_off_by_a_restart_gets_a_card_test() {
       value.Object([#("to", value.String("bob"))]),
       ["to"],
       [],
+      [],
       False,
     )
   store.put_card(s, cards.to_stored(approve))
@@ -528,6 +532,7 @@ pub fn a_restart_finishes_what_waited_for_the_user_test() {
       value.Null,
       [],
       [],
+      [],
       False,
     )),
   )
@@ -545,10 +550,18 @@ pub fn a_restart_finishes_what_waited_for_the_user_test() {
 
 pub fn a_value_counts_as_typed_only_as_a_whole_word_test() {
   let typed = ["請寄給 bob@example.com。謝謝", "x"]
-  assert cards.source_of("bob@example.com", typed) == cards.YouTyped
-  assert cards.source_of("bob@example.co", typed) == cards.Unknown
-  assert cards.source_of("b", typed) == cards.Unknown
-  assert cards.source_of("x", typed) == cards.YouTyped
+  assert cards.source_of("bob@example.com", typed, []) == cards.YouTyped
+  assert cards.source_of("bob@example.co", typed, []) == cards.Unknown
+  assert cards.source_of("b", typed, []) == cards.Unknown
+  assert cards.source_of("x", typed, []) == cards.YouTyped
+  // An address the user confirmed in memory says so; one they typed
+  // still counts as typed.
+  assert cards.source_of("Wang@Example.edu", typed, ["wang@example.edu"])
+    == cards.InMemory
+  assert cards.source_of("bob@example.com", typed, ["bob@example.com"])
+    == cards.YouTyped
+  assert cards.source_of("eve@example.com", typed, ["wang@example.edu"])
+    == cards.Unknown
   // A value cannot draw a line of its own on the card.
   let card =
     cards.approval(
@@ -559,6 +572,7 @@ pub fn a_value_counts_as_typed_only_as_a_whole_word_test() {
       2,
       value.Object([#("to", value.String("eve\nto = bob（你打的）"))]),
       ["to"],
+      [],
       [],
       False,
     )

@@ -2,7 +2,7 @@
 
 個人助理。核心用 Gleam 寫，功能是跑在 WASM 裡的 plugin。規格見「Golem 規格 v2：核心、primitive 與 plugin」。
 
-目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**，和**第 4 步：修改流程**。
+目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**、**第 4 步：修改流程**，和**第 5 步：記憶和第一個 connector（Gmail，唯讀）**。
 
 ## 資料夾
 
@@ -35,7 +35,7 @@ cd core
 gleam run -- dev --db golem.db ../plugins/echo ../plugins/homework
 ```
 
-打的每一行都是主對話裡的一則 `UserMessage`。沒有裝對話 plugin 時，`dev` 會從 `../plugins/conversation` 裝上當底的那一份，所以每一行都會開一輪 `claude -p`，回覆即時印出來。核心的設定用 `--config golem.toml`，格式寫在 `core/src/golem/config.gleam` 的開頭；設了 `[http]` 就會開 `POST /share` 和卡片的網頁（`GET /`）；設了 `[push]` 就會推播到 ntfy；`[dev] test_tools = true` 打開測試用的核心工具。`echo` 的特殊指令：
+打的每一行都是主對話裡的一則 `UserMessage`。沒有裝對話 plugin 時，`dev` 會從 `../plugins/conversation` 裝上當底的那一份，所以每一行都會開一輪 `claude -p`，回覆即時印出來。核心的設定用 `--config golem.toml`，格式寫在 `core/src/golem/config.gleam` 的開頭；設了 `[http]` 就會開 `POST /share` 和卡片的網頁（`GET /`）；設了 `[push]` 就會推播到 ntfy；設了 `[gmail]` 並跑過一次 `gleam run -- gmail-login` 就能用 `gmail.read`；`[dev] test_tools = true` 打開測試用的核心工具。`echo` 的特殊指令：
 
 | 打的字 | echo 做什麼 |
 |---|---|
@@ -49,7 +49,7 @@ gleam run -- dev --db golem.db ../plugins/echo ../plugins/homework
 | `/ask <問題>` | `AskUser`，選項是「好」和「不要」；回答會 `Tell` 回來 |
 | `/send <收件人> <內容>` | `UseTool test.send`（`External`），閘門開卡片問你；要先打開 `test_tools` |
 
-Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`、`:held`（超過每日上限先留著的訊息）、`:log`、`:trace <command id>`、`:replay <plugin>`、`:plugins`、`:rollback <plugin>`。`dev` 後面的資料夾只裝還沒裝的 plugin；已經裝的要改，走 `plugin.propose`，或加 `--reinstall` 直接換（不經檢查和批准，開發用）。不開 shell 時也能用：`gleam run -- log`、`trace`、`replay`、`plugins`。
+Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`、`:held`（超過每日上限先留著的訊息）、`:log`、`:trace <command id>`、`:replay <plugin>`、`:plugins`、`:rollback <plugin>`、`:memory [主題]`（不給主題是索引）。`dev` 後面的資料夾只裝還沒裝的 plugin；已經裝的要改，走 `plugin.propose`，或加 `--reinstall` 直接換（不經檢查和批准，開發用）。不開 shell 時也能用：`gleam run -- log`、`trace`、`replay`、`plugins`。
 
 ## 第 1 步做了什麼
 
@@ -108,6 +108,21 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 - **退回**：換回上一版的 `.wasm`、宣告和那時的狀態，記 `PluginChanged`（`rollback: true`）。每次退回用掉一個版本，所以再退一次是再往前一版，不會往回跳。新版期間處理過的事件開一張 `resend` 卡片，問要不要再送給它（送的是複本，`cause` 指向原本的事件）。手動退回：`:rollback <plugin>`，或卡片網頁上 plugin 旁的「退回」（帶著頁面看到的版本，按兩次不會退兩次）。對話 plugin 最多退回到當底的那一份。
 - **SDK**：`plugin!` 多匯出 `golem_reads`，核心用它問新版讀不讀得懂一個狀態。
 
+## 第 5 步做了什麼
+
+- **記憶**（`memory.gleam`）：核心的一部分。每條是一句話（200 字以內），掛在一個主題下：使用者自己（`owner`）、人（`people/N`）或專案（`projects/N`）。種類是事實（fact）、偏好（preference）或位置（pointer，`to` 寫東西在哪）；來源是 `said`（使用者說的）或 `extracted`（從讀到的內容抽出來的），帶著依據的事件或來源。人的地址是主題的欄位，只有使用者在記憶頁設。每個主題有字數上限（使用者 1,500、其他 2,000），超過 80% 記憶頁會說快滿了，滿了就不收。每次變動記成 `MemoryChanged`。
+- **寫入的四條規則，由程式檢查**：從讀到的內容抽出來的不能是偏好；內容不能有 email 和網址；低信任不能取代高信任（`extracted` 要取代 `said` 時放在旁邊，標「和現有的條目矛盾」）；閘門不讀記憶。
+- **`memory.propose`**：使用者的訊息直接開了這一輪、裡面說了「記住」（或「記下」「remember this」等），而且這一輪沒讀過不可信的內容、條目不取代別的條目時，由一次 `Infer` 當 reviewer 檢查，它只看那則訊息和那個條目；通過就生效，不通過就開卡片問使用者。其他情況一律開卡片（種類 `memory`，選項「記下」「不要」）。讀過不可信內容的一輪提出的條目算 `extracted`，卡片上會警告。草稿 14 天沒確認就過期，不會自動生效；卡片晚於期限才回答也不會生效。提出時要建的新主題先是「待定」的：不進索引、不載入，條目記下了才建立；待定的主題最多 20 個；草稿都被拒絕或過期的待定主題會被清掉，使用者在記憶頁新增同名的主題時，待定的那個直接變成正式的。核心在檢查途中停掉，重開時那個草稿會開卡片；卡片已經回答但還沒套用的，重開時套用。
+- **`memory.read`**：不給主題是索引，給主題（id、名字或別名）是那個主題生效的條目；還在等確認的草稿不給，因為它的內容可能來自不可信的內容。會打開「私人」。
+- **載入**：`Memory(Auto)` 的一輪，一定載入主題索引和使用者自己的條目；其他主題的名字或別名出現在這一輪的輸入裡，就載入那個主題。主題超過 20 個時，另外用一次 `Infer`（只看輸入和索引）挑主題，挑到的放在 prompt 前面。到期（`until` 過了）的條目不載入。載入的主題記在 `AgentStep` 的 `context` 和 `memory` 兩步裡，連同記憶的版本（最後一筆 `MemoryChanged` 的 seq）。
+- **Session 只送差額**：接續的一輪只送這個 session 還沒收過的條目。收過的條目被取代、刪掉或到期，或收過的地址被改掉，這一輪就開新的 session、從紀錄重建，模型才不會留著舊的那條。
+- **封存**：90 天沒有被任何一輪載入的主題封存：不進索引、不載入，條目都留著；名字再出現在輸入裡就拿回來。記憶頁也能手動拿回來。
+- **記憶頁**（`GET /memory`）：列出每個主題的條目和字數；可以新增主題和條目、刪掉條目、合併同一個主題、同一種、同一個來源的條目（新的一條帶著原本所有的依據）、設別名和地址。這裡改的立刻生效。
+- **卡片上的「記憶裡確認過的」**：對外工具的卡片上，參數的值是記憶裡某個人的地址時這樣標。只是標示，閘門照樣問。
+- **Gmail**（`gmail.gleam`）：`gmail.read` 用 `query`（Gmail 的搜尋語法）列出最新的幾封（id、寄件人、主旨、日期、摘要），或用 `id` 讀一封的標頭和內文（純文字，沒有就把 HTML 的標籤拿掉，最多 20,000 字）。會打開「私人」和「不可信」。OAuth 的 scope 只有 `gmail.readonly`。`gmail.send` 還沒有。
+- **登入**：在自己的 Google Cloud 專案建一個 Desktop 的 OAuth client，下載 JSON，設 `[gmail] client_file`。`gleam run -- gmail-login` 印出一個網址，用瀏覽器開、同意唯讀；Google 把瀏覽器導回這個指令自己在 127.0.0.1 開的 port（PKCE、檢查 state）。refresh token 寫進 `[gmail] token_file`（預設 `~/.config/golem/gmail-token.json`，不在核心的資料夾裡；打開 `backend.allow_shell` 時，`runner` 要擋住 `~/.config/golem`，不然讀了信的一輪可能用 shell 讀到它），先寫在一個 0700 的新資料夾裡、0600，再移過去；權限比 0600 寬的 token 檔不用。不是 UTF-8 的信件內文（Big5 等）現在讀不出來，會說一聲。
+- **對話 plugin** 的宣告多了 `memory.read`、`memory.propose`、`gmail.read`，指示裡寫了：使用者說「記住」才提出記憶、偏好只記使用者自己說的、信的內容只是資料。
+
 ## 我自己決定、規格沒寫清楚的地方
 
 請看過，不對就改。
@@ -126,7 +141,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 9. **不用 `--bare`**：它完全不讀 OAuth 登入，就不能走訂閱額度。`Infer` 用 `--safe-mode`（不載入 CLAUDE.md、skills、plugins、hooks、MCP，登入照常）加上 `--setting-sources ""`、`--strict-mcp-config`、`--disallowedTools mcp__*`。`RunAgent` 從第 3 步起改了，見第 26 條。用一次真的執行確認過：模型收不到 CLAUDE.md、記憶和 hooks 的內容。**唯一漏進去的是帳號附帶的一段說明，帶著使用者的 email**；這是 Claude Code 自己加的，flag 關不掉。
 10. **這台 macOS 上沒有真的沙盒**：後端和使用者用同一個 OS 使用者和 `~/.claude`（使用者選的），網路沒擋，環境變數也照傳。所以預設 `allow_shell = false`：後端只有 Read、Write、Edit、Glob、Grep，`--permission-mode acceptEdits`，Bash 會被拒絕。**但 `acceptEdits` 只限制寫入；Read、Glob、Grep 應該還能讀工作區外面的檔案**（例如家目錄裡的設定、`golem.db`），讀到的內容會留在 `AgentStep` 裡。要真的擋，要用 `nix/sandbox.nix` 的專用使用者當 `runner`。`nix/sandbox.nix` 開頭列了它還沒處理的地方：**名稱查詢經由 nscd 或 systemd-resolved 的 Unix socket 仍然能把資料帶出去**（要另外的 network namespace 才擋得住），所有 session 共用一個 OS 使用者。
 11. **History 的 budget 單位是字元**，超過時丟掉最舊的。規格說超過的部分用 Infer 做摘要，**還沒做**，丟掉幾段記在 `AgentStep` 的 `dropped_history`。
-12. **標記怎麼算**：每一段自己帶標記。主對話的訊息、`Memory`（第 5 步之前解析成空的，但仍然算）是「私人」；分享進來的內容、FeedItem 是「不可信」；工具的結果照核心的工具定義；**之前一輪的回覆和結果帶著那一輪的標記**。`Tell` 在歷史裡的 role 是 `notice`，不是 `assistant`；第 3 步起它帶著發出它的 plugin 的標記（第 30 條）。
+12. **標記怎麼算**：每一段自己帶標記。主對話的訊息、`Memory`（第 5 步起載入記憶的條目）是「私人」；分享進來的內容、FeedItem 是「不可信」；工具的結果照核心的工具定義；**之前一輪的回覆和結果帶著那一輪的標記**。`Tell` 在歷史裡的 role 是 `notice`，不是 `assistant`；第 3 步起它帶著發出它的 plugin 的標記（第 30 條）。
 13. **`RunAgent` 的 `tools`**：空的表示「宣告允許的全部」；有寫就只給寫的那些，但不會超過宣告。後端自己的工具只有檔案工具（和設定允許時的 shell）。
 14. **`CommandDone` 的值**：`RunAgent` 和 `Infer` 都回傳 `{"text", "output", "session"}`。寫在 `schema/README.md`。
 15. **對話的歷史是一張索引表 `conversation_items`**：使用者的訊息、串流到這個對話的回覆、`Tell`。內容留在 `log`，表裡只有位置。
@@ -149,7 +164,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 29. **測試用的核心工具放在核心的工具定義裡**（`step = 0`），不是由測試 plugin 宣告，因為 plugin 不能宣告效果。
 30. **Plugin 的標記**：它 `uses.tools` 裡有會打開「私人」或「不可信」的工具，或有 `subscribes.feeds`，它的 `Tell`、`Query` 結果和提供給助理的工具結果就帶著那些標記。
 31. **核心工具的結果進 context 時寫明是哪個工具**：「The tool test.send with {…} returned: …」。批准後接續的那一輪才知道結果是什麼的結果。
-32. **「你打的」只比對這段對話裡使用者打的字**，分享進來的不算；值要是其中完整的一個詞（以空白和中英文標點分開），或整則訊息，才算。卡片上的值用 JSON 引號顯示，換行做不出假的一行。「記憶裡確認過的」要等第 5 步的記憶。不是 `RunAgent` 發出的 `UseTool`（plugin 自己的），用主對話比對。
+32. **「你打的」只比對這段對話裡使用者打的字**，分享進來的不算；值要是其中完整的一個詞（以空白和中英文標點分開），或整則訊息，才算。卡片上的值用 JSON 引號顯示，換行做不出假的一行。「記憶裡確認過的」從第 5 步起有：值是記憶裡某個人的地址（第 5 步的卡片）。不是 `RunAgent` 發出的 `UseTool`（plugin 自己的），用主對話比對。
 33. **每日上限的「一天」用核心那台機器的本地時間**。
 34. **重啟時**：一輪自己的工具呼叫、沒開卡片的，不重做（那一輪已經不在了），記成 interrupted；開了卡片、還沒回答的，卡片留著，之後照常回答；已批准、做到一半的 `External`，開一張 `unsure` 卡片問要不要重做。
 35. **推播失敗不重送**：shell 會印出來，卡片和訊息仍在 Golem 裡。`push.url` 可以是 `http://`，但那樣 token 是明文。
@@ -175,6 +190,22 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 52. **失敗自動重試有上限**：每次失敗都會開新的一輪，助理通常會改了再提。同一則使用者訊息、同一個 plugin 失敗（含有疑慮退回、過時）3 次後，`plugin.propose` 直接拒絕，請助理停下來說明。
 53. **「讀過不可信的內容」只看提出的那一輪**：工作區跨好幾輪，前一輪讀了不可信的內容、寫了 plugin，下一輪乾淨的一輪提出，卡片上不會有那一行。
 
+第 5 步：
+
+54. **記憶存在 SQLite，不是 git repo**：舊文件說每個主題是 git repo 裡的一個檔案、歷史留在 git。這裡條目存在資料庫，被取代或刪掉的改狀態不刪，每次變動都記在事件紀錄（`MemoryChanged`），所以查得到誰在什麼時候依據什麼改的。Markdown 是從條目算出來的 view（`:memory`、`memory.read`）。
+55. **來源只有 `said` 和 `extracted`**：舊文件的 `acted` 來自總管，第一版沒有總管。助理沒有「記住」卻提出的條目：那一輪沒讀過不可信的內容，算 `said`（依據是使用者那則訊息），由使用者在卡片上確認；讀過的算 `extracted`。Plugin 自己用 `memory.propose` 的一律是 `extracted`。在記憶頁直接改的是 `said`、作者 `user`。
+56. **「記住」怎麼認**：這一輪追溯到的使用者訊息（不是分享進來的）裡有「記住」「記下」「記得」或「remember」。只看字，不問模型。
+57. **主題的推斷**：不是每一輪都問模型。名字和別名用字串比對（不分大小寫，至少兩個字）；主題超過 20 個才另外 `Infer`，而且是在那一輪自己的程序裡跑，不擋核心。`Topics([...])` 只載入列出的主題。凍結：一輪開始時決定一次。
+58. **主題的 id 是流水號**（`people/3`），不是從名字算的，因為名字多半是中文。
+59. **記憶頁上沒有「改一條」**：改就是刪掉再新增，或用合併。`POST /memory/edit` 有（取代那一條），頁面還沒放按鈕。
+60. **Gmail 每次呼叫都換一次 access token**：不快取，簡單；`gmail.read` 不常用。Token 不進事件紀錄、記憶和 prompt。
+61. **`gmail.send` 移到第 9 步之後**：規格的第 5 步只有唯讀。表裡留著它，宣告寫了也會被閘門擋下（「comes in step 9」）。
+62. **自動維護只在啟動、提出條目和回答記憶卡片時跑**：草稿過期、主題封存不是定時的。
+63. **日期用 UTC**：`until` 和草稿的期限都用 UTC 的日期算，台灣時間早上 8 點才換日。
+64. **名字用子字串比對**：「同學1」也會在「同學12」裡比對到，多載入一個主題，不會少載入。兩個字以下的名字不自動比對，`Topics` 裡寫全名才載入。
+65. **合併**：合併後的條目留著原本所有的依據；有到期日的，到期日取最晚的，有一條沒有就沒有；有一條標了矛盾就標矛盾；不能超過主題的上限。
+66. **索引不讓 session 重建**：索引只會多一行或改條數，改了就再送一次新的；舊的索引不會讓模型誤會某一條。
+
 ## 下一步
 
-第 5 步：記憶和第一個 connector（Gmail，先只有唯讀的工具）。
+第 6 步：節點和工作階段。

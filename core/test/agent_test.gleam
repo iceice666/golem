@@ -351,14 +351,23 @@ pub fn restart_interrupts_a_run_test() {
   core.stop(env.c)
   // The run was cut off. After the restart the plugin gets an error, not a
   // second run.
+  // The Tell can come while the core recovers, before the test listens, so
+  // it is read from the store.
   let env = boot(db, fake, [])
-  let assert core.Told(text:, ..) = told(env.notices)
-  assert text
-    == "這一輪沒有完成：interrupted: the core restarted while this run was going"
   process.sleep(2500)
   let assert Ok(s) = store.open(db)
   assert store.command_status(s, string.inspect(id) <> "/conversation/0")
     == Ok("done")
+  let assert Ok(text) =
+    store.commands_with_status(s, store.Done)
+    |> list.find_map(fn(q) {
+      case q.command {
+        primitive.Tell(text:, ..) -> Ok(text)
+        _ -> Error(Nil)
+      }
+    })
+  assert text
+    == "這一輪沒有完成：interrupted: the core restarted while this run was going"
   store.close(s)
   core.stop(env.c)
 }
