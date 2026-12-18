@@ -1,0 +1,615 @@
+//// Everything the core keeps, in one SQLite file in WAL mode.
+////
+//// - `log` is the event log. It is the only source of truth and only grows.
+//// - `plugins` holds each plugin's approved declaration, version and latest state.
+//// - `snapshots` holds a plugin's state from before each new version was loaded.
+//// - `event_targets`, `commands` and `timers` are indexes that the core can
+////   rebuild from the log. They make restart and timers simple.
+////
+//// Only the core process writes, so writes never interleave.
+
+import gleam/bit_array
+import gleam/crypto
+import gleam/dynamic/decode
+import gleam/int
+import gleam/json.{type Json}
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import gleam/time/calendar
+import gleam/time/timestamp
+import golem/primitive.{type Command, type Event, type EventBody, type Origin}
+import sqlight
+
+pub type Store {
+  Store(db: sqlight.Connection)
+}
+
+const schema =
+  "
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS log (
+  seq INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  at TEXT NOT NULL,
+  event INTEGER,
+  plugin TEXT,
+  command TEXT,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS log_event ON log(event);
+CREATE INDEX IF NOT EXISTS log_command ON log(command);
+CREATE TABLE IF NOT EXISTS event_targets (
+  event INTEGER NOT NULL,
+  plugin TEXT NOT NULL,
+  PRIMARY KEY (plugin, event)
+);
+CREATE TABLE IF NOT EXISTS modules (
+  hash TEXT PRIMARY KEY,
+  bytes BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plugins (
+  name TEXT PRIMARY KEY,
+  manifest TEXT NOT NULL,
+  module TEXT NOT NULL,
+  source TEXT NOT NULL,
+  state TEXT NOT NULL,
+  last_event INTEGER NOT NULL,
+  updates INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+  id INTEGER PRIMARY KEY,
+  plugin TEXT NOT NULL,
+  manifest TEXT NOT NULL,
+  module TEXT NOT NULL,
+  source TEXT NOT NULL,
+  state TEXT NOT NULL,
+  last_event INTEGER NOT NULL,
+  updates INTEGER NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS commands (
+  id TEXT PRIMARY KEY,
+  plugin TEXT NOT NULL,
+  event INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS commands_status ON commands(status);
+CREATE TABLE IF NOT EXISTS timers (
+  plugin TEXT NOT NULL,
+  name TEXT NOT NULL,
+  at TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  cause INTEGER NOT NULL,
+  PRIMARY KEY (plugin, name)
+);
+"
+
+pub fn open(path: String) -> Result(Store, String) {
+  use db <- result.try(sqlight.open(path) |> result.map_error(db_error))
+  use _ <- result.try(sqlight.exec(schema, db) |> result.map_error(db_error))
+  Ok(Store(db))
+}
+
+pub fn close(store: Store) -> Nil {
+  let _ = sqlight.close(store.db)
+  Nil
+}
+
+pub fn db_error(e: sqlight.Error) -> String {
+  "sqlite: " <> e.message
+}
+
+fn exec(store: Store, sql: String, args: List(sqlight.Value)) -> Nil {
+  let assert Ok(_) = sqlight.query(sql, store.db, args, decode.success(Nil))
+  Nil
+}
+
+fn query(store: Store, sql: String, args: List(sqlight.Value), decoder) {
+  let assert Ok(rows) = sqlight.query(sql, store.db, args, decoder)
+  rows
+}
+
+/// Run `f` in one SQLite transaction. A crash inside rolls everything back.
+pub fn transaction(store: Store, f: fn() -> a) -> a {
+  let assert Ok(_) = sqlight.exec("BEGIN IMMEDIATE", store.db)
+  let out = f()
+  let assert Ok(_) = sqlight.exec("COMMIT", store.db)
+  out
+}
+
+/// The current time in RFC 3339, UTC, whole seconds.
+pub fn now() -> String {
+  let #(seconds, _) =
+    timestamp.system_time() |> timestamp.to_unix_seconds_and_nanoseconds
+  timestamp.from_unix_seconds(seconds)
+  |> timestamp.to_rfc3339(calendar.utc_offset)
+}
+
+pub fn hash(text: String) -> String {
+  crypto.hash(crypto.Sha256, bit_array.from_string(text))
+  |> bit_array.base16_encode
+  |> string.lowercase
+}
+
+// ------------------------------------------------------------------- log
+
+pub type Record {
+  Record(
+    seq: Int,
+    kind: String,
+    at: String,
+    event: Option(Int),
+    plugin: Option(String),
+    command: Option(String),
+    data: String,
+  )
+}
+
+fn record_decoder() {
+  use seq <- decode.field(0, decode.int)
+  use kind <- decode.field(1, decode.string)
+  use at <- decode.field(2, decode.string)
+  use event <- decode.field(3, decode.optional(decode.int))
+  use plugin <- decode.field(4, decode.optional(decode.string))
+  use command <- decode.field(5, decode.optional(decode.string))
+  use data <- decode.field(6, decode.string)
+  decode.success(Record(seq:, kind:, at:, event:, plugin:, command:, data:))
+}
+
+const record_columns = "seq, kind, at, event, plugin, command, data"
+
+fn next_seq(store: Store) -> Int {
+  let assert [seq] =
+    query(store, "SELECT IFNULL(MAX(seq), 0) + 1 FROM log", [], {
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+  seq
+}
+
+/// Append one record to the log and return its sequence number.
+pub fn append(
+  store: Store,
+  kind: String,
+  event: Option(Int),
+  plugin: Option(String),
+  command: Option(String),
+  data: Json,
+) -> Int {
+  let seq = next_seq(store)
+  exec(
+    store,
+    "INSERT INTO log (seq, kind, at, event, plugin, command, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    [
+      sqlight.int(seq),
+      sqlight.text(kind),
+      sqlight.text(now()),
+      sqlight.nullable(sqlight.int, event),
+      sqlight.nullable(sqlight.text, plugin),
+      sqlight.nullable(sqlight.text, command),
+      sqlight.text(json.to_string(data)),
+    ],
+  )
+  seq
+}
+
+pub fn records(store: Store, after: Int, limit: Int) -> List(Record) {
+  query(
+    store,
+    "SELECT "
+      <> record_columns
+      <> " FROM log WHERE seq > ? ORDER BY seq LIMIT ?",
+    [sqlight.int(after), sqlight.int(limit)],
+    record_decoder(),
+  )
+}
+
+pub fn records_about_event(store: Store, event: Int) -> List(Record) {
+  query(
+    store,
+    "SELECT " <> record_columns <> " FROM log WHERE event = ? ORDER BY seq",
+    [sqlight.int(event)],
+    record_decoder(),
+  )
+}
+
+pub fn records_about_command(store: Store, command: String) -> List(Record) {
+  query(
+    store,
+    "SELECT " <> record_columns <> " FROM log WHERE command = ? ORDER BY seq",
+    [sqlight.text(command)],
+    record_decoder(),
+  )
+}
+
+pub fn records_of_kind(store: Store, kind: String) -> List(Record) {
+  query(
+    store,
+    "SELECT " <> record_columns <> " FROM log WHERE kind = ? ORDER BY seq",
+    [sqlight.text(kind)],
+    record_decoder(),
+  )
+}
+
+// ---------------------------------------------------------------- events
+
+/// Write an `EventReceived` record. The event's id is the record's sequence number.
+pub fn add_event(
+  store: Store,
+  cause: Option(Int),
+  origin: Origin,
+  body: EventBody,
+  targets: List(String),
+) -> Event {
+  use <- transaction(store)
+  let id = next_seq(store)
+  let event = primitive.Event(id:, cause:, origin:, at: now(), body:)
+  let seq =
+    append(
+      store,
+      "EventReceived",
+      Some(id),
+      None,
+      None,
+      json.object([
+        #("event", primitive.event_to_json(event)),
+        #("targets", json.array(targets, json.string)),
+      ]),
+    )
+  let assert True = seq == id
+  list.each(targets, fn(plugin) {
+    exec(store, "INSERT INTO event_targets (event, plugin) VALUES (?, ?)", [
+      sqlight.int(id),
+      sqlight.text(plugin),
+    ])
+  })
+  event
+}
+
+fn event_from_record() {
+  use data <- decode.field(0, decode.string)
+  let assert Ok(event) =
+    json.parse(data, decode.at(["event"], primitive.event_decoder()))
+  decode.success(event)
+}
+
+pub fn event(store: Store, id: Int) -> Result(Event, Nil) {
+  query(
+    store,
+    "SELECT data FROM log WHERE seq = ? AND kind = 'EventReceived'",
+    [sqlight.int(id)],
+    event_from_record(),
+  )
+  |> list.first
+}
+
+/// Events sent to `plugin` that it has not processed yet, in order.
+pub fn pending_events(store: Store, plugin: String, after: Int) -> List(Event) {
+  query(
+    store,
+    "SELECT l.data FROM event_targets t JOIN log l ON l.seq = t.event
+     WHERE t.plugin = ? AND t.event > ? ORDER BY t.event",
+    [sqlight.text(plugin), sqlight.int(after)],
+    event_from_record(),
+  )
+}
+
+/// Events sent to `plugin` after `after` and up to `until`, for replay.
+pub fn events_between(
+  store: Store,
+  plugin: String,
+  after: Int,
+  until: Int,
+) -> List(Event) {
+  query(
+    store,
+    "SELECT l.data FROM event_targets t JOIN log l ON l.seq = t.event
+     WHERE t.plugin = ? AND t.event > ? AND t.event <= ? ORDER BY t.event",
+    [sqlight.text(plugin), sqlight.int(after), sqlight.int(until)],
+    event_from_record(),
+  )
+}
+
+// --------------------------------------------------------------- plugins
+
+pub type Plugin {
+  Plugin(
+    name: String,
+    manifest: String,
+    module: String,
+    source: String,
+    state: String,
+    last_event: Int,
+    updates: Int,
+  )
+}
+
+/// A plugin's version: the hash of its module and where its source came from.
+pub fn version(plugin: Plugin) -> String {
+  string.slice(plugin.module, 0, 16) <> "@" <> plugin.source
+}
+
+fn plugin_decoder() {
+  use name <- decode.field(0, decode.string)
+  use manifest <- decode.field(1, decode.string)
+  use module <- decode.field(2, decode.string)
+  use source <- decode.field(3, decode.string)
+  use state <- decode.field(4, decode.string)
+  use last_event <- decode.field(5, decode.int)
+  use updates <- decode.field(6, decode.int)
+  decode.success(Plugin(
+    name:,
+    manifest:,
+    module:,
+    source:,
+    state:,
+    last_event:,
+    updates:,
+  ))
+}
+
+const plugin_columns =
+  "name, manifest, module, source, state, last_event, updates"
+
+pub fn plugins(store: Store) -> List(Plugin) {
+  query(
+    store,
+    "SELECT " <> plugin_columns <> " FROM plugins ORDER BY name",
+    [],
+    plugin_decoder(),
+  )
+}
+
+pub fn plugin(store: Store, name: String) -> Result(Plugin, Nil) {
+  query(
+    store,
+    "SELECT " <> plugin_columns <> " FROM plugins WHERE name = ?",
+    [sqlight.text(name)],
+    plugin_decoder(),
+  )
+  |> list.first
+}
+
+pub fn save_module(store: Store, hash: String, bytes: BitArray) -> Nil {
+  exec(store, "INSERT OR IGNORE INTO modules (hash, bytes) VALUES (?, ?)", [
+    sqlight.text(hash),
+    sqlight.blob(bytes),
+  ])
+}
+
+pub fn module_bytes(store: Store, hash: String) -> Result(BitArray, Nil) {
+  query(
+    store,
+    "SELECT bytes FROM modules WHERE hash = ?",
+    [sqlight.text(hash)],
+    {
+      use b <- decode.field(0, decode.bit_array)
+      decode.success(b)
+    },
+  )
+  |> list.first
+}
+
+/// Save a snapshot of a plugin as it is now. Returns the snapshot id.
+pub fn snapshot(store: Store, plugin: Plugin) -> Int {
+  let assert [id] =
+    query(
+      store,
+      "INSERT INTO snapshots (plugin, manifest, module, source, state, last_event, updates, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      [
+        sqlight.text(plugin.name),
+        sqlight.text(plugin.manifest),
+        sqlight.text(plugin.module),
+        sqlight.text(plugin.source),
+        sqlight.text(plugin.state),
+        sqlight.int(plugin.last_event),
+        sqlight.int(plugin.updates),
+        sqlight.text(now()),
+      ],
+      {
+        use id <- decode.field(0, decode.int)
+        decode.success(id)
+      },
+    )
+  id
+}
+
+/// The latest snapshot of a plugin, as a `Plugin` row.
+pub fn latest_snapshot(store: Store, name: String) -> Result(Plugin, Nil) {
+  query(
+    store,
+    "SELECT plugin, manifest, module, source, state, last_event, updates
+     FROM snapshots WHERE plugin = ? ORDER BY id DESC LIMIT 1",
+    [sqlight.text(name)],
+    plugin_decoder(),
+  )
+  |> list.first
+}
+
+pub fn put_plugin(store: Store, plugin: Plugin) -> Nil {
+  exec(
+    store,
+    "INSERT INTO plugins (name, manifest, module, source, state, last_event, updates)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET manifest = excluded.manifest,
+       module = excluded.module, source = excluded.source, state = excluded.state,
+       last_event = excluded.last_event, updates = excluded.updates",
+    [
+      sqlight.text(plugin.name),
+      sqlight.text(plugin.manifest),
+      sqlight.text(plugin.module),
+      sqlight.text(plugin.source),
+      sqlight.text(plugin.state),
+      sqlight.int(plugin.last_event),
+      sqlight.int(plugin.updates),
+    ],
+  )
+}
+
+/// The newest event id in the log, or 0.
+pub fn last_event(store: Store) -> Int {
+  let assert [n] =
+    query(
+      store,
+      "SELECT IFNULL(MAX(seq), 0) FROM log WHERE kind = 'EventReceived'",
+      [],
+      {
+        use n <- decode.field(0, decode.int)
+        decode.success(n)
+      },
+    )
+  n
+}
+
+// -------------------------------------------------------------- commands
+
+pub type CommandStatus {
+  /// Committed with its update, not yet through the gate.
+  New
+  /// The gate let it through; it has not finished.
+  Allowed
+  /// Waiting for the user.
+  Asked
+  /// Finished, or refused, or failed.
+  Done
+  /// The core restarted while it ran, and it may have had an effect.
+  Uncertain
+}
+
+pub fn status_name(status: CommandStatus) -> String {
+  case status {
+    New -> "new"
+    Allowed -> "allowed"
+    Asked -> "asked"
+    Done -> "done"
+    Uncertain -> "uncertain"
+  }
+}
+
+pub type QueuedCommand {
+  QueuedCommand(id: String, plugin: String, event: Int, command: Command)
+}
+
+pub fn add_command(store: Store, queued: QueuedCommand) -> Nil {
+  exec(
+    store,
+    "INSERT OR IGNORE INTO commands (id, plugin, event, body, status) VALUES (?, ?, ?, ?, 'new')",
+    [
+      sqlight.text(queued.id),
+      sqlight.text(queued.plugin),
+      sqlight.int(queued.event),
+      sqlight.text(json.to_string(primitive.command_to_json(queued.command))),
+    ],
+  )
+}
+
+pub fn set_status(store: Store, id: String, status: CommandStatus) -> Nil {
+  exec(store, "UPDATE commands SET status = ? WHERE id = ?", [
+    sqlight.text(status_name(status)),
+    sqlight.text(id),
+  ])
+}
+
+pub fn commands_with_status(
+  store: Store,
+  status: CommandStatus,
+) -> List(QueuedCommand) {
+  query(
+    store,
+    "SELECT id, plugin, event, body FROM commands WHERE status = ? ORDER BY event, id",
+    [sqlight.text(status_name(status))],
+    {
+      use id <- decode.field(0, decode.string)
+      use plugin <- decode.field(1, decode.string)
+      use event <- decode.field(2, decode.int)
+      use body <- decode.field(3, decode.string)
+      let assert Ok(command) = json.parse(body, primitive.command_decoder())
+      decode.success(QueuedCommand(id:, plugin:, event:, command:))
+    },
+  )
+}
+
+pub fn command_status(store: Store, id: String) -> Result(String, Nil) {
+  query(store, "SELECT status FROM commands WHERE id = ?", [sqlight.text(id)], {
+    use s <- decode.field(0, decode.string)
+    decode.success(s)
+  })
+  |> list.first
+}
+
+// ---------------------------------------------------------------- timers
+
+pub type Timer {
+  Timer(plugin: String, name: String, at: String, payload: String, cause: Int)
+}
+
+pub fn put_timer(store: Store, timer: Timer) -> Nil {
+  exec(
+    store,
+    "INSERT INTO timers (plugin, name, at, payload, cause) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(plugin, name) DO UPDATE SET at = excluded.at,
+       payload = excluded.payload, cause = excluded.cause",
+    [
+      sqlight.text(timer.plugin),
+      sqlight.text(timer.name),
+      sqlight.text(timer.at),
+      sqlight.text(timer.payload),
+      sqlight.int(timer.cause),
+    ],
+  )
+}
+
+pub fn timer(store: Store, plugin: String, name: String) -> Result(Timer, Nil) {
+  timers_where(store, "WHERE plugin = ? AND name = ?", [
+    sqlight.text(plugin),
+    sqlight.text(name),
+  ])
+  |> list.first
+}
+
+pub fn timers(store: Store) -> List(Timer) {
+  timers_where(store, "", [])
+}
+
+fn timers_where(store: Store, where: String, args) -> List(Timer) {
+  query(
+    store,
+    "SELECT plugin, name, at, payload, cause FROM timers "
+      <> where
+      <> " ORDER BY at",
+    args,
+    {
+      use plugin <- decode.field(0, decode.string)
+      use name <- decode.field(1, decode.string)
+      use at <- decode.field(2, decode.string)
+      use payload <- decode.field(3, decode.string)
+      use cause <- decode.field(4, decode.int)
+      decode.success(Timer(plugin:, name:, at:, payload:, cause:))
+    },
+  )
+}
+
+pub fn delete_timer(store: Store, plugin: String, name: String) -> Nil {
+  exec(store, "DELETE FROM timers WHERE plugin = ? AND name = ?", [
+    sqlight.text(plugin),
+    sqlight.text(name),
+  ])
+}
+
+pub fn count(store: Store, table: String) -> Int {
+  let assert [n] =
+    query(store, "SELECT COUNT(*) FROM " <> table, [], {
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+  n
+}
+
+pub fn int_text(n: Int) -> String {
+  int.to_string(n)
+}

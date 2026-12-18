@@ -1,0 +1,1 @@
+{"type":"UseTool","tool":"gmail.read","args":{"query":"is:unread","limit":10}}

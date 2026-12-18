@@ -1,0 +1,6 @@
+/target/
+/core/build/
+*.db
+*.db-wal
+*.db-shm
+.direnv/

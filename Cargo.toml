@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["sdk", "plugins/echo", "plugins/homework"]
+
+[workspace.dependencies]
+golem_sdk = { path = "sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Plugins run with no imports. A panic must become a trap, not a call to the host.
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

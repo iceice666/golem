@@ -1,0 +1,21 @@
+name = "echo"
+description = "測試用的 plugin：回覆使用者打的字，也用來測試核心迴圈的每一條路"
+
+[subscribes]
+events = ["UserMessage", "TimerFired", "CommandDone"]
+topics = []
+
+[uses]
+tools = []
+agent = false
+ask = false
+infer = false
+timers = true
+tell = true
+emits = ["echo.heard"]
+queries = ["homework.due_soon"]
+
+[[exposes]]
+name = "count"
+description = "收過幾則訊息"
+args = {}

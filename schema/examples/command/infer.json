@@ -1,0 +1,1 @@
+{"type":"Infer","context":[{"type":"Instruction","text":"從這封信抽出寄件人、要做的事、期限。"},{"type":"EventContent","event":41}],"output":{"type":"object","properties":{"from":{"type":"string"},"task":{"type":"string"},"due":{"type":["string","null"]}},"required":["from","task","due"]},"via":{"type":"ClaudeCli"}}

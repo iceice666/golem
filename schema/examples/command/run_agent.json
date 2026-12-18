@@ -1,0 +1,1 @@
+{"type":"RunAgent","run":{"backend":"ClaudeCode","context":[{"type":"Instruction","text":"你是 Golem。"},{"type":"Memory","select":{"type":"Auto"}},{"type":"History","conversation":"main","budget":20000},{"type":"EventContent","event":12}],"tools":["homework.add","memory.read"],"output":null,"place":{"type":"Sandbox"},"session":"main","stream_to":"main"}}

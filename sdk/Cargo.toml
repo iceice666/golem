@@ -1,0 +1,9 @@
+[package]
+name = "golem_sdk"
+version = "0.1.0"
+edition = "2021"
+description = "SDK for Golem plugins"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

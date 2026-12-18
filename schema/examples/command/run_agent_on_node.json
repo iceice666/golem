@@ -1,0 +1,1 @@
+{"type":"RunAgent","run":{"backend":"Codex","context":[{"type":"Instruction","text":"把測試修好"}],"tools":[],"output":null,"place":{"type":"OnNode","node":"framework","path":"/home/brian/code/slime_os"},"session":null,"stream_to":null}}

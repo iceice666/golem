@@ -1,0 +1,26 @@
+name = "homework"
+description = "追蹤作業的期限，到期時提醒"
+
+[subscribes]
+events = ["ToolCalled", "TimerFired"]
+topics = ["echo.heard"]
+
+[uses]
+tools = []
+agent = false
+ask = false
+infer = false
+timers = true
+tell = true
+emits = []
+queries = []
+
+[[provides]]
+name = "add"
+description = "新增一項作業"
+args = { title = "string", due = "timestamp?" }
+
+[[exposes]]
+name = "due_soon"
+description = "列出在 before 之前到期的作業。Query 沒有時鐘，所以時間由呼叫的一方給"
+args = { before = "timestamp" }
