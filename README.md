@@ -2,7 +2,7 @@
 
 個人助理。核心用 Gleam 寫，功能是跑在 WASM 裡的 plugin。規格見「Golem 規格 v2：核心、primitive 與 plugin」。
 
-目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**、**第 4 步：修改流程**、**第 5 步：記憶和第一個 connector（Gmail，唯讀）**，**第 6 步：節點和工作階段**，和**第 7 步：畫面（view 和沙盒的 iframe）**。
+目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**、**第 4 步：修改流程**、**第 5 步：記憶和第一個 connector（Gmail，唯讀）**，**第 6 步：節點和工作階段**，**第 7 步：畫面（view 和沙盒的 iframe）**，和**第 8 步：OpenAI 後端（Sign in with ChatGPT）**。規格的第 8 步原本是 Codex 後端，改成用 Sign in with ChatGPT 直接呼叫 OpenAI 的 API，用的是使用者自己 ChatGPT 方案的額度（見第 81 條）。
 
 ## 資料夾
 
@@ -39,7 +39,7 @@ cd core
 gleam run -- dev --db golem.db ../plugins/echo ../plugins/homework
 ```
 
-打的每一行都是主對話裡的一則 `UserMessage`。沒有裝對話 plugin 時，`dev` 會從 `../plugins/conversation` 裝上當底的那一份，所以每一行都會開一輪 `claude -p`，回覆即時印出來。核心的設定用 `--config golem.toml`，格式寫在 `core/src/golem/config.gleam` 的開頭；設了 `[http]` 就會開 `POST /share` 和卡片的網頁（`GET /`）；設了 `[push]` 就會推播到 ntfy；設了 `[gmail]` 並跑過一次 `gleam run -- gmail-login` 就能用 `gmail.read`；設了 `[nodes.<名字>]`（要有 `[http]`）節點就能連 `GET /node`；`[dev] test_tools = true` 打開測試用的核心工具。`echo` 的特殊指令：
+打的每一行都是主對話裡的一則 `UserMessage`。沒有裝對話 plugin 時，`dev` 會從 `../plugins/conversation` 裝上當底的那一份，所以每一行都會開一輪 `claude -p`，回覆即時印出來。核心的設定用 `--config golem.toml`，格式寫在 `core/src/golem/config.gleam` 的開頭；設了 `[http]` 就會開 `POST /share` 和卡片的網頁（`GET /`）；設了 `[push]` 就會推播到 ntfy；設了 `[gmail]` 並跑過一次 `gleam run -- gmail-login` 就能用 `gmail.read`；設了 `[openai]` 並跑過一次 `gleam run -- openai-login` 就能用 ChatGPT 的方案（見第 8 步）；設了 `[nodes.<名字>]`（要有 `[http]`）節點就能連 `GET /node`；`[dev] test_tools = true` 打開測試用的核心工具。`echo` 的特殊指令：
 
 | 打的字 | echo 做什麼 |
 |---|---|
@@ -49,6 +49,7 @@ gleam run -- dev --db golem.db ../plugins/echo ../plugins/homework
 | `/forbidden` | `UseTool gmail.send`，宣告沒寫，整批被拒 |
 | `/panic`、`/loop`、`/many` | trap、fuel 用完、超過 32 個 `Command` |
 | `/infer <問題>` | `Infer`，要求回覆符合 `{"answer": string}` |
+| `/infer-api <模型> <問題>` | 同上，但走 OpenAI 後端（`Api`）；要先設 `[openai]` 並登入 |
 | `/peek <事件>` | `Infer` 讀那個事件；不是送給 echo 的會被拒絕 |
 | `/ask <問題>` | `AskUser`，選項是「好」和「不要」；回答會 `Tell` 回來 |
 | `/send <收件人> <內容>` | `UseTool test.send`（`External`），閘門開卡片問你；要先打開 `test_tools` |
@@ -156,6 +157,21 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 - **例子**：`homework` 的畫面每一項有「做完了」的按鈕（`done`，值 `{"index": n, "title": …}`；那個位置的標題對不上就不動，所以舊的畫面不會刪錯項目），下面有新增作業的表單（`add`，標題最多 200 字）。有期限的作業在到期前按了「做完了」，到期時就不再提醒；之後新增同名、有期限的作業照樣會提醒。
 - **順便修的 bug**：頁面原本送 `Referrer-Policy: no-referrer`，瀏覽器因此在表單送出時帶 `Origin: null`，被同站檢查擋下，在 Chromium 上連登入都不行。改成 `same-origin`。
 
+## 第 8 步做了什麼
+
+- **登入**（`openai_auth.gleam`）：`gleam run -- openai-login` 在 `127.0.0.1:1455/auth/callback`（`[openai] redirect_port`）等 OpenAI 回來，印出 auth.openai.com 的網址，你在瀏覽器登入 ChatGPT、允許 Golem。OAuth 加 PKCE。第一次登入時 Golem 註冊成一個 app（`client_id=dynamic_agent_client`），OpenAI 在回來的網址上給它自己的 client id；之後的登入和每次換 token 都用這個 id，不會再註冊一次。`ext_agent_host_id` 每個安裝做一次，之後一直用同一個。Golem 跑在沒有瀏覽器的機器上時，先 `ssh -L 1455:127.0.0.1:1455 那台機器` 再登入。只有 Plus 和 Pro 的帳號能用。
+- **Token**：存在 `[openai] token_file`（預設 `~/.config/golem/openai-token.json`，0600），有 client id、host id、access token、refresh token 和到期時間。access token 一小時；剩不到兩分鐘時先換新。refresh token 每次換新都會換成新的一個，舊的就不能再用，所以換新時拿一個鎖，兩輪不會同時換。OpenAI 說 refresh token 不能用了（`invalid_grant`、`refresh_token_reused` 這幾個錯誤碼，例如過了 30 天沒用），就清掉 token、留著 client id 和 host id，錯誤訊息請你重新登入；別的錯誤不清。清之前先確認檔案裡還是同一個 refresh token，所以核心在跑的時候重新登入，不會被它清掉。Token 不進事件紀錄、記憶或 prompt。
+- **主對話**：設了 `[openai] main = true` 而且登入過，對話 plugin 的每一輪改用 OpenAI；沒登入時照舊用 Claude Code。對話 plugin 不用改。迴圈在核心裡（`openai.gleam`），跑在那一輪自己的 process：送 request → 讀串流 → 模型要呼叫工具時，照它說的呼叫 → 把結果送回去 → 直到模型不再呼叫工具。工具呼叫走和 Claude Code 一樣的工具伺服器那條路（只是不經 HTTP），所以每次呼叫都是一個 command、過閘門、會打開標記、要批准的照樣開卡片並結束這一輪。回覆的文字照樣即時顯示在對話裡；每一步記成 `AgentStep`（`init`、`assistant`、`tool_result`）。一輪最多 40 次 request。
+- **檔案工具**（`files.gleam`）：這個後端沒有自己的檔案工具，所以核心給三個：`file_list`、`file_read`（最多 256 KiB）、`file_write`（最多 1 MiB），只能碰這個 session 的工作區。這樣助理照樣能讀 `PLUGINS.md`、寫 plugin，再用 `plugin.propose` 提出；沒有 shell，編譯和測試照舊由核心在提出時做。名字只有一個 `_`，所以不會和工具伺服器上的工具（都是 `a__b`）撞名。
+- **私人的工作區**：檔案工具在核心的 process 裡、用核心的使用者跑。所以 OpenAI 的輪不用一般的工作區（沙盒的使用者能寫，可能趁工具執行時把資料夾換成連結），而是用 `<workspaces>.openai/work/<plugin>/<session>`；`<workspaces>.openai/` 是 0700，只有核心的使用者能開（`nix/sandbox.nix` 會建好它；它的上一層不能讓沙盒的使用者寫）。另外還檢查：路徑一定是相對的、不能有 `..`、路徑上任何一段都不能是連結；有其他 hard link 的檔案不讀；寫入是寫一個新檔再換上去，不會經過連結寫到別處。
+- **Session**：這個 API 不存東西（每次都 `store: false`、`stream: true`），所以 Golem 自己存：每個有名字的 session 一個 JSON 檔，放在 `<workspaces>.openai/sessions/`，裡面是送出和收到的 item。每一輪成功後寫一個新檔；核心存下新的 id 時刪掉舊檔，一輪失敗、session 不再接續、或換到 Claude Code 時也刪掉；session 的 id 以 `openai-` 開頭，所以在 Claude Code 和 OpenAI 之間切換時不會接錯 session，而是重新建一個。檔案超過 400 KB、或不見了，就當成 session 不見了，核心從事件紀錄重新組 context，和 Claude Code 弄丟 session 時一樣。
+- **Infer**：plugin 的 `Infer` 指定 `Api(model)` 時走 OpenAI，用那個模型；沒設 `[openai]` 或沒登入時失敗並說明原因。核心自己的 `Infer`（「記住」的 reviewer、修改的獨立驗證、挑記憶主題）在設了 `[openai]` 而且登入過時也改用 OpenAI，用 `[openai] model`。`ClaudeCli` 照舊用 `claude -p`。有 `output` schema 時送 `text.format`（`json_schema`），核心照舊自己檢查回覆。
+- **錯誤**：用量到上限（429，或串流裡的 `error` 事件）的訊息附上 https://chatgpt.com/settings/usage；帳號不能用、暫時不能用、登入不被接受，各有一句說明。串流沒有 `response.completed` 就結束，當成失敗。
+- **停下**：核心停下時，串流中的 request 會取消；同一回合裡還沒做的工具呼叫不再做，時間用完也一樣。
+- **Codex**：`RunAgent` 的 `Codex` 和 `Infer` 的 `CodexCli` 都會失敗，錯誤訊息指到 `[openai]`。schema 和 SDK 沒改。
+- **測試**（`core/test/openai_test.gleam`）：用一個在 127.0.0.1 上的假 OpenAI（token 端點和 `/v1/responses` 的串流），不會呼叫真的 OpenAI。測了登入的網址和兩次登入、換 token（包括不清掉登入的錯誤）、十輪同時要 token 時只換一次、主對話的整個迴圈（工具過閘門、檔案工具、串流、接續 session、只留一個 session 檔）、session 不見時重建、沒登入時用 Claude Code、錯誤、`Infer`（包括核心自己帶 schema 的）和檔案工具擋路徑。
+- **沒有驗證的**：我沒有 ChatGPT 帳號可以試，所以**沒有對真的 OpenAI 跑過**。登入流程、`text.format`、function tool 的格式、模型名稱都是照文件寫的，要你登入後試過才知道。
+
 ## 我自己決定、規格沒寫清楚的地方
 
 請看過，不對就改。
@@ -180,7 +196,7 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 15. **對話的歷史是一張索引表 `conversation_items`**：使用者的訊息、串流到這個對話的回覆、`Tell`。內容留在 `log`，表裡只有位置。
 16. **當底的對話 plugin**：就是 `plugins/conversation`。`dev` 在沒有對話 plugin 時裝上它。它是對話 plugin 的第一個快照，所以退回最遠退到它；它不會被移除。
 17. **`/share` 只聽 127.0.0.1，要 token**：從手機用要另外放在 HTTPS 的 reverse proxy 後面。PWA 和 `share_target` 的 manifest 還沒做（使用者決定這一步只做端點），所以手機上還沒實際分享過。
-18. **`Codex`、`OnNode`、`Api`**：回傳 `CommandDone` 錯誤，寫明第幾步才有。（`OnNode` 從第 6 步起改成說明要用 `session.start`，見決定 69。）
+18. **`Codex`、`OnNode`、`Api`**：回傳 `CommandDone` 錯誤，寫明第幾步才有。（`OnNode` 從第 6 步起改成說明要用 `session.start`，見決定 69。第 8 步起 `Api` 走 OpenAI 後端，`Codex` 和 `CodexCli` 的錯誤指到 `[openai]`，見決定 81 和 90。）
 19. **`EventContent` 只能引用送給這個 plugin 的事件**，不然這個 Command 失敗。不然一個 plugin 可以用遞增的 id 讀到別人的事件。
 20. **Session 屬於提出它的 plugin**：後端 session 用 `<plugin>/<名字>` 區分，名字只能用小寫字母、數字、`_`、`-`。工作區是 `<workspaces>/<plugin>/<名字>`。
 21. **一輪的歷史停在它自己的輸入之前**，依「回應哪個事件」排序，所以排隊的訊息不會提早出現。跟這一輪的輸入一起來、所以被留下的項目（例如別的 plugin 對同一則訊息的 `Tell`），下一輪接續 session 時會補送（`sessions.sent_anchor`）。`sent_upto` 只在一輪成功時才存；失敗或被重啟打斷時，清掉後端 session，下一輪從紀錄重建。
@@ -258,7 +274,18 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 78. **按鈕和表單的值**：規格只說按下帶 `data-action` 的元素、表單送出時送 `UserAction`。這裡定成：值來自 `data-value`（JSON 或文字）或表單欄位組成的物件。action 最多 100 個字。plugin 不用在宣告裡訂閱 `UserAction`，和卡片的回答一樣直接送給它。
 79. **按了之後等 plugin 跑完**：最多等 5 秒，然後重新載入畫面。超過 5 秒、或核心忙到沒回答，就提示「還在處理」；連線斷掉時提示「不知道送出了沒有」並重新載入，讓你先看現在的狀態再按。`update` 出錯時畫面不會變，原因照樣在 shell 和事件紀錄裡。等待途中 plugin 被退回或重新安裝時，可能顯示成「跑完了」但那個動作沒有生效（退回時會開卡片問要不要「重送」那些事件）。
 80. **畫面的內容由 plugin 跳脫**：核心不清理 plugin 回傳的 HTML，只靠沙盒和 CSP 限制它能做的事。plugin 把不可信的文字不跳脫就放進畫面時，那段文字能改畫面的樣子（例如做出假的按鈕），但送出的 action 只會到這個 plugin，而且是 `View` 來源的 `UserAction`，不能回答卡片。plugin 要自己檢查 `source`，會刪東西或對外的動作不要只憑畫面上的一按就做。
+81. **第 8 步不用 Codex，改用 Sign in with ChatGPT**：使用者的決定。Codex CLI 每次開一個 process，自己有 shell，要靠沙盒擋；Sign in with ChatGPT 是一個 HTTP API，用的一樣是 ChatGPT 方案的額度，模型只說要呼叫什麼，每個工具都是 Golem 的、都過閘門。代價是：還在 preview、文件沒說可以常駐自動呼叫、每次要送完整的歷史、Plus 的 5 小時上限和使用者自己用 Codex 共用。
+82. **主對話的 agent loop 先做在核心裡**：使用者的決定。規格的「之後：自己的 loop」是寫成 plugin，那要改 `Infer`（加工具欄位、帶回 function call）、標記沿著 cause 傳、讓 `Infer` 能串流，都會動到 schema 和 SDK。做在核心裡可以直接沿用現在的標記、批准卡片和串流。之後要搬成 plugin 時，HTTP、token 和串流這幾層可以沿用。
+83. **用不用 OpenAI 由核心的設定決定**：使用者的決定。plugin 讀不到核心的設定，對話 plugin 也寫死 `ClaudeCode`；改 schema 加一種後端，切換就要走 plugin 的修改流程。所以 `[openai] main = true` 時，核心把對話 plugin 的那幾輪改走 OpenAI。別的 plugin 的 `RunAgent` 照舊用 Claude Code。
+84. **核心給檔案工具，不給 shell**：使用者的決定（沒有檔案工具就寫不了 plugin）。工具名是 `file_list`、`file_read`、`file_write`，只給 OpenAI 的輪，不經閘門，和 Claude Code 自己的檔案工具一樣；路徑的檢查見第 8 步。
+85. **模型名稱一定要設**：使用者的決定。我不確定 Sign in with ChatGPT 能用哪些模型名稱，所以不給預設值。
+86. **ID token 不檢查也不存**：Golem 只用 access token，不用使用者的身分；access token 是直接從 token 端點經 TLS 拿到的。登入時照樣送 `nonce`。
+87. **收到 401 不自動換 token 重試**：文件沒說 401 要先換 token。token 是照到期時間換新的；401 就請使用者重新登入。503（暫時不能用）也不自動重試，這一輪直接失敗並說明。
+88. **推理（reasoning）的 item 不送回去，item 的 id 也拿掉**：沒有 `store`，伺服器不認得之前的 id，也接不上推理的內容。只送回訊息和 function call。工具結果送給模型時最多 50,000 字。
+89. **session 檔超過 400 KB 就重來**：Claude Code 會自己壓縮 session，這個 API 不會，每次都送全部。超過時從事件紀錄重新組 context，歷史照對話 plugin 的預算（40,000 字）取最近的部分。
+90. **核心自己的 `Infer` 在登入後改用 OpenAI**：使用者的決定。沒登入時照舊用 `claude -p`，所以設了 `[openai]` 還沒登入也能用。
+91. **OpenAI 的輪用自己的工作區**：review 發現，檔案工具用核心的使用者跑，如果工作區是沙盒的使用者也能寫的那個，它可以趁檢查完、還沒開檔的空檔把資料夾換成連結，讓核心讀寫別的檔案（例如 token 檔）。所以 OpenAI 的輪改用只有核心的使用者能開的資料夾。代價是：主對話在 Claude Code 和 OpenAI 之間切換時，兩邊看到的工作區是不同的資料夾；plugin repo 的複本每一輪開始時都會放好，所以寫 plugin 不受影響。
 
 ## 下一步
 
-第 8 步：Codex 後端。
+第一版的 8 步都做完了。下一件事是用真的 ChatGPT 帳號試第 8 步：設好 `[openai]`、跑 `gleam run -- openai-login`、打開 `main`，看主對話、檔案工具和 `Infer` 是不是都正常。

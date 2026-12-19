@@ -11,12 +11,14 @@
 //! | `/loop`            | loop for ever, so the call runs out of fuel           |
 //! | `/many`            | return 40 commands, more than the limit of 32         |
 //! | `/infer <text>`    | `Infer` with an output schema `{"answer": string}`    |
+//! | `/infer-api <model> <text>` | the same `Infer`, on the OpenAI backend (`Api`) |
 //! | `/peek <event>`    | `Infer` that reads event `<event>` (refused unless it was sent to echo) |
 //! | `/ask <question>`  | `AskUser` with the choices 好 and 不要; the answer is told back |
 //! | `/send <to> <text>`| `UseTool test.send`, an `External` test tool, so the gate asks |
 
 use golem_sdk::{
-    json, plugin, ActionSource, Command, CommandResult, ContextItem, Event, EventBody, Value,
+    json, plugin, ActionSource, Command, CommandResult, ContextItem, Event, EventBody, Provider,
+    Value,
 };
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +59,22 @@ pub fn update(mut state: State, event: Event) -> (State, Vec<Command>) {
                     Command::set_timer("echo", at.trim(), json!({ "set_at": event.at })),
                     Command::tell(&conversation, format!("好，{} 提醒你", at.trim())),
                 ]
+            } else if let Some(rest) = text.strip_prefix("/infer-api ") {
+                let model = rest.split_whitespace().next().unwrap_or("").to_string();
+                vec![Command::Infer {
+                    context: vec![
+                        ContextItem::instruction(
+                            "Answer the question in the message in one short sentence.",
+                        ),
+                        ContextItem::event(event.id),
+                    ],
+                    output: Some(json!({
+                        "type": "object",
+                        "properties": { "answer": { "type": "string" } },
+                        "required": ["answer"]
+                    })),
+                    via: Provider::Api { model },
+                }]
             } else if text.starts_with("/infer ") {
                 vec![Command::infer(
                     vec![

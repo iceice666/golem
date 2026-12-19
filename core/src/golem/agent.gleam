@@ -4,11 +4,13 @@
 
 import gleam/erlang/process
 import gleam/list
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import golem/claude
 import golem/config
+import golem/openai
+import golem/openai_auth
 import golem/value.{type Value}
 import simplifile
 
@@ -113,8 +115,35 @@ fn drain(
   }
 }
 
-/// One `Infer`: no tools, no session. It runs in an empty folder.
+/// One `Infer` of the core itself (the reviewers, picking memory): on the
+/// OpenAI backend when it is set and logged in, otherwise `claude -p`.
 pub fn infer(
+  backend: config.Backend,
+  system: String,
+  prompt: String,
+  output: Option(Value),
+) -> Result(claude.Final, String) {
+  case backend.openai {
+    Some(o) ->
+      case openai_auth.logged_in(o) {
+        True ->
+          openai.infer(
+            o,
+            o.model,
+            system,
+            prompt,
+            output,
+            backend.infer_timeout_ms,
+          )
+        False -> infer_claude(backend, system, prompt, output)
+      }
+    None -> infer_claude(backend, system, prompt, output)
+  }
+}
+
+/// One `Infer` with `claude -p`: no tools, no session. It runs in an empty
+/// folder.
+pub fn infer_claude(
   backend: config.Backend,
   system: String,
   prompt: String,
@@ -186,4 +215,27 @@ fn prompt_file(backend: config.Backend) -> Result(String, String) {
     |> result.replace_error("cannot make " <> dir <> " private"),
   )
   Ok(dir <> "/" <> new_session_id() <> ".txt")
+}
+
+/// The OpenAI backend's own folder, next to the workspaces and not in them:
+/// `work/` has its runs' workspaces and `sessions/` its session files. Only
+/// the core's user can open it, because its file tools run as the core's
+/// user: the sandbox user, who can write in the workspaces, must not be able
+/// to change a folder under them (with a link) while they run.
+pub fn openai_root(backend: config.Backend) -> String {
+  trim_slashes(absolute(backend.workspaces)) <> ".openai"
+}
+
+/// Make `openai_root` if it is missing, and make it private.
+pub fn make_openai_root(backend: config.Backend) -> Result(String, String) {
+  let dir = openai_root(backend)
+  use _ <- result.try(
+    simplifile.create_directory_all(dir)
+    |> result.replace_error("cannot make the folder " <> dir),
+  )
+  use _ <- result.try(
+    simplifile.set_permissions_octal(dir, 0o700)
+    |> result.replace_error("cannot make " <> dir <> " private"),
+  )
+  Ok(dir)
 }

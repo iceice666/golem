@@ -39,6 +39,7 @@ fn settings(fake: String) -> config.Config {
       workspaces: fake <> "/work",
       run_timeout_ms: 20_000,
       infer_timeout_ms: 20_000,
+      openai: None,
     ),
   )
 }

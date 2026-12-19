@@ -144,12 +144,15 @@ in
     users.groups.${cfg.user} = { };
     users.users.${cfg.coreUser}.extraGroups = [ "golem-work" ];
 
-    # The core keeps its prompt files in `<workspaces>.prompts`, which only
-    # the core user can open, so the sandbox user cannot plant links there.
+    # The core keeps its prompt files in `<workspaces>.prompts`, and the
+    # OpenAI backend its workspaces and sessions in `<workspaces>.openai`.
+    # Only the core user can open them, so the sandbox user cannot plant
+    # links there. Their parent must not be writable by the sandbox user.
     systemd.tmpfiles.rules = [
       "d ${cfg.configDir} 0700 ${cfg.user} ${cfg.user} -"
       "d ${cfg.workspaces} 2770 ${cfg.coreUser} golem-work -"
       "d ${cfg.workspaces}.prompts 0700 ${cfg.coreUser} - -"
+      "d ${cfg.workspaces}.openai 0700 ${cfg.coreUser} - -"
     ];
 
     networking.hosts = cfg.pinnedHosts;

@@ -42,6 +42,8 @@ import golem/guide
 import golem/json_schema
 import golem/manifest.{type Manifest}
 import golem/memory
+import golem/openai
+import golem/openai_auth
 import golem/primitive.{
   type AgentRun, type Command, type Event, type EventBody, type Origin,
   CommandDone, Emitted, FeedItem, FromSystem, TimerFired, UserMessage,
@@ -1680,8 +1682,41 @@ fn guard(ok: Bool, message: String, next: fn() -> Result(a, String)) {
   }
 }
 
-fn not_yet(what: String, step: Int) -> Result(Value, String) {
-  Error(what <> " comes in step " <> int.to_string(step) <> " of the spec")
+/// Step 8 of the spec was the Codex backend. The ChatGPT plan is used
+/// through Sign in with ChatGPT instead (the `openai` module).
+const no_codex =
+  "the Codex backend is not supported: a ChatGPT plan is used through [openai] in the core's config (Sign in with ChatGPT)"
+
+/// The OpenAI backend for a run of `plugin`: with `[openai] main`, the
+/// conversation plugin's runs use it, if the user has logged in. Otherwise
+/// they use Claude Code.
+fn openai_for(state: State, plugin: String) -> Option(config.OpenAi) {
+  case state.config.backend.openai {
+    Some(o) if o.main ->
+      case plugin == manifest.conversation_plugin && openai_auth.logged_in(o) {
+        True -> Some(o)
+        False -> None
+      }
+    _ -> None
+  }
+}
+
+/// Remove an OpenAI session file that nothing will continue. Claude Code
+/// keeps its own sessions; their ids are left alone.
+fn drop_openai_session(state: State, id: String) -> Nil {
+  case string.starts_with(id, openai.session_prefix) {
+    True ->
+      openai.delete_session(
+        agent.openai_root(state.config.backend) <> "/sessions",
+        id,
+      )
+    False -> Nil
+  }
+}
+
+/// A saved backend session continues only on the backend that made it.
+fn same_backend(saved: String, via: Option(config.OpenAi)) -> Bool {
+  string.starts_with(saved, openai.session_prefix) == option.is_some(via)
 }
 
 fn execute(state: State, queued: store.QueuedCommand, origin: Origin) -> State {
@@ -2417,8 +2452,7 @@ fn start_or_wait(
   run: AgentRun,
 ) -> State {
   case run.backend, run.place, run.session {
-    primitive.Codex, _, _ ->
-      fail_now(state, queued, origin, not_yet("the Codex backend", 8))
+    primitive.Codex, _, _ -> fail_now(state, queued, origin, Error(no_codex))
     // The spec's two ways to start a work session are the user's own, and
     // the session.start tool (the user approves each time).
     _, primitive.OnNode(..), _ ->
@@ -2498,6 +2532,7 @@ fn start_agent(
   first_call: Int,
 ) -> State {
   let key = option.map(run.session, session_key(queued.plugin, _))
+  let via = openai_for(state, queued.plugin)
   let saved = case key {
     Some(k) ->
       store.session(state.store, k)
@@ -2513,6 +2548,7 @@ fn start_agent(
   let live =
     !rebuild
     && saved.backend_session != ""
+    && same_backend(saved.backend_session, via)
     && key != None
     && memory.session_still_true(state.store, memory_sent)
   let since = case live, run.session {
@@ -2561,7 +2597,14 @@ fn start_agent(
           first_step,
           "context",
           json.object([
-            #("backend", json.string("ClaudeCode")),
+            #("backend", case via {
+              Some(_) -> json.string("OpenAi")
+              None -> json.string("ClaudeCode")
+            }),
+            #("model", case via {
+              Some(o) -> json.string(o.model)
+              None -> json.nullable(state.config.backend.model, json.string)
+            }),
             #("session", json.nullable(run.session, json.string)),
             #("backend_session", json.string(session.id)),
             #("resumed", json.bool(live)),
@@ -2589,6 +2632,11 @@ fn start_agent(
             ),
           ]),
         )
+        // A session that is not continued is not needed any more.
+        case live {
+          False -> drop_openai_session(state, saved.backend_session)
+          True -> Nil
+        }
         case key {
           Some(k) ->
             store.put_session(
@@ -2616,7 +2664,12 @@ fn start_agent(
         queued.plugin
         <> "/"
         <> option.unwrap(run.session, ".run-" <> agent.new_session_id())
-      let folder = repo.absolute(backend.workspaces) <> "/" <> workspace
+      // A run on the OpenAI backend works in its private folder (see
+      // `agent.openai_root`); a session there is not the Claude Code one.
+      let folder = case via {
+        None -> repo.absolute(backend.workspaces) <> "/" <> workspace
+        Some(_) -> agent.openai_root(backend) <> "/work/" <> workspace
+      }
       // A run that may propose a plugin change gets a copy of the plugin
       // repo and the guide.
       let proposes =
@@ -2638,9 +2691,13 @@ fn start_agent(
         )
       let pid =
         spawn_run(state, queued, origin, AgentKind(run, live), fn() {
-          case proposes {
-            True -> prepare_workspace(config, folder)
-            False -> Nil
+          let ready = case via {
+            Some(_) -> agent.make_openai_root(backend) |> result.replace(Nil)
+            None -> Ok(Nil)
+          }
+          case proposes, ready {
+            True, Ok(Nil) -> prepare_workspace(config, folder)
+            _, _ -> Nil
           }
           let prompt = case resolved.memory {
             Some(memory.Selection(pick: Some(pick), ..)) -> {
@@ -2650,16 +2707,53 @@ fn start_agent(
             }
             _ -> resolved.prompt
           }
-          agent.run_agent(
-            backend,
-            resolved.system,
-            prompt,
-            run.output,
-            session,
-            server,
-            workspace,
-            fn(progress) { process.send(self, RunProgress(id, progress)) },
-          )
+          case via {
+            None ->
+              agent.run_agent(
+                backend,
+                resolved.system,
+                prompt,
+                run.output,
+                session,
+                server,
+                workspace,
+                fn(progress) { process.send(self, RunProgress(id, progress)) },
+              )
+            // The same tool server path as Claude Code, without HTTP.
+            Some(settings) -> {
+              use _ <- result.try(ready)
+              openai.run_agent(
+                settings,
+                resolved.system,
+                prompt,
+                run.output,
+                session,
+                openai.Tools(
+                  list: fn() { ask(self, ToolList(tool_key, token, _), 10_000) },
+                  call: fn(name, args) {
+                    ask(
+                      self,
+                      ToolCall(tool_key, token, name, args, _),
+                      config.tools.call_timeout_ms + 5000,
+                    )
+                  },
+                ),
+                folder,
+                agent.openai_root(backend) <> "/sessions",
+                run.session != None,
+                backend.run_timeout_ms,
+                fn(step) {
+                  process.send(
+                    self,
+                    RunProgress(id, case step {
+                      openai.Delta(text) -> agent.Delta(text)
+                      openai.Step(kind, data) -> agent.Step(kind, data)
+                    }),
+                  )
+                },
+              )
+            }
+          }
         })
       let running =
         Running(
@@ -2704,62 +2798,121 @@ fn start_infer(
   via: primitive.Provider,
 ) -> State {
   case via {
-    primitive.CodexCli ->
-      fail_now(state, queued, origin, not_yet("Infer with CodexCli", 8))
-    primitive.Api(_) ->
-      fail_now(
-        state,
-        queued,
-        origin,
-        Error("Infer with Api is not in the first version; use ClaudeCli"),
-      )
-    primitive.ClaudeCli ->
-      case
-        context.resolve(state.store, queued.plugin, items, context.Everything)
-      {
-        Error(e) -> fail_now(state, queued, origin, Error(e))
-        Ok(resolved) -> {
-          agent_step(
+    primitive.CodexCli -> fail_now(state, queued, origin, Error(no_codex))
+    primitive.Api(model) ->
+      case state.config.backend.openai {
+        Some(o) ->
+          case openai_auth.logged_in(o) {
+            True ->
+              spawn_infer(
+                state,
+                queued,
+                origin,
+                items,
+                output,
+                Some(#(o, model)),
+              )
+            False ->
+              fail_now(
+                state,
+                queued,
+                origin,
+                Error(
+                  "Infer with Api needs the ChatGPT login: the user runs `gleam run -- openai-login`",
+                ),
+              )
+          }
+        None ->
+          fail_now(
             state,
             queued,
-            0,
-            "context",
-            json.object([
-              #("backend", json.string("ClaudeCli")),
-              #("private", json.bool(resolved.private)),
-              #("untrusted", json.bool(resolved.untrusted)),
-              #("refs", json.preprocessed_array(resolved.refs)),
-              #("dropped_history", json.int(resolved.dropped)),
-            ]),
+            origin,
+            Error(
+              "Infer with Api needs [openai] in the core's config (Sign in with ChatGPT)",
+            ),
           )
-          let backend = state.config.backend
-          let pid =
-            spawn_run(state, queued, origin, InferKind(output), fn() {
-              agent.infer(backend, resolved.system, resolved.prompt, output)
-            })
-          let running =
-            Running(
-              queued:,
-              origin:,
-              key: "",
-              token: "",
-              tools: dict.new(),
-              calls: 0,
-              private: resolved.private,
-              untrusted: resolved.untrusted,
-              conversation: None,
-              session: None,
-              steps: 1,
-              sent_upto: 0,
-              sent_anchor: 0,
-              pid:,
-              workspace: "",
-              memory_refs: [],
-              memory_fresh: False,
-            )
-          State(..state, runs: dict.insert(state.runs, queued.id, running))
-        }
       }
+    primitive.ClaudeCli ->
+      spawn_infer(state, queued, origin, items, output, None)
+  }
+}
+
+/// One `Infer`: on `claude -p`, or on the OpenAI backend with a model.
+fn spawn_infer(
+  state: State,
+  queued: store.QueuedCommand,
+  origin: Origin,
+  items: List(primitive.ContextItem),
+  output: Option(Value),
+  via: Option(#(config.OpenAi, String)),
+) -> State {
+  case context.resolve(state.store, queued.plugin, items, context.Everything) {
+    Error(e) -> fail_now(state, queued, origin, Error(e))
+    Ok(resolved) -> {
+      agent_step(
+        state,
+        queued,
+        0,
+        "context",
+        json.object([
+          #("backend", case via {
+            Some(_) -> json.string("Api")
+            None -> json.string("ClaudeCli")
+          }),
+          #("model", case via {
+            Some(#(_, model)) -> json.string(model)
+            None -> json.nullable(state.config.backend.model, json.string)
+          }),
+          #("private", json.bool(resolved.private)),
+          #("untrusted", json.bool(resolved.untrusted)),
+          #("refs", json.preprocessed_array(resolved.refs)),
+          #("dropped_history", json.int(resolved.dropped)),
+        ]),
+      )
+      let backend = state.config.backend
+      let pid =
+        spawn_run(state, queued, origin, InferKind(output), fn() {
+          case via {
+            None ->
+              agent.infer_claude(
+                backend,
+                resolved.system,
+                resolved.prompt,
+                output,
+              )
+            Some(#(settings, model)) ->
+              openai.infer(
+                settings,
+                model,
+                resolved.system,
+                resolved.prompt,
+                output,
+                backend.infer_timeout_ms,
+              )
+          }
+        })
+      let running =
+        Running(
+          queued:,
+          origin:,
+          key: "",
+          token: "",
+          tools: dict.new(),
+          calls: 0,
+          private: resolved.private,
+          untrusted: resolved.untrusted,
+          conversation: None,
+          session: None,
+          steps: 1,
+          sent_upto: 0,
+          sent_anchor: 0,
+          pid:,
+          workspace: "",
+          memory_refs: [],
+          memory_fresh: False,
+        )
+      State(..state, runs: dict.insert(state.runs, queued.id, running))
+    }
   }
 }
 
@@ -2991,6 +3144,10 @@ fn end_run(
             store.put_session(state.store, case result {
               // The backend has everything up to the start of this run.
               Ok(final) if !final.is_error && final.session != "" -> {
+                case row.backend_session != final.session {
+                  True -> drop_openai_session(state, row.backend_session)
+                  False -> Nil
+                }
                 case running.memory_fresh {
                   True -> store.clear_session_memory(state.store, key)
                   False -> Nil
@@ -3005,7 +3162,10 @@ fn end_run(
               }
               // We do not know what the backend session saw. The next run
               // builds the context again from the log.
-              _ -> store.Session(..row, backend_session: "")
+              _ -> {
+                drop_openai_session(state, row.backend_session)
+                store.Session(..row, backend_session: "")
+              }
             })
           Error(Nil) -> Nil
         }
@@ -3169,11 +3329,13 @@ fn recover(state: State) -> State {
           case q.command {
             primitive.RunAgent(primitive.AgentRun(session: Some(name), ..)) ->
               case store.session(state.store, session_key(q.plugin, name)) {
-                Ok(row) ->
+                Ok(row) -> {
+                  drop_openai_session(state, row.backend_session)
                   store.put_session(
                     state.store,
                     store.Session(..row, backend_session: ""),
                   )
+                }
                 Error(Nil) -> Nil
               }
             _ -> Nil

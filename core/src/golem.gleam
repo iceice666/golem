@@ -3,6 +3,7 @@
 ////     gleam run -- dev [--db PATH] [--config PATH] [--reinstall] [PLUGIN_DIR ...]
 ////     gleam run -- vendor [--config PATH]
 ////     gleam run -- gmail-login [--config PATH]
+////     gleam run -- openai-login [--config PATH]
 ////     gleam run -- log [--db PATH] [--after SEQ]
 ////     gleam run -- trace [--db PATH] COMMAND_ID
 ////     gleam run -- replay [--db PATH] PLUGIN
@@ -35,6 +36,7 @@ import golem/core
 import golem/gmail
 import golem/http
 import golem/manifest
+import golem/openai_auth
 import golem/primitive
 import golem/repo
 import golem/store
@@ -64,6 +66,23 @@ pub fn main() -> Nil {
       io.println("logged in; the token is in " <> settings.gmail.token_file)
       Ok(Nil)
     }
+    ["openai-login"] -> {
+      use settings <- result.try(load_config(config_path))
+      use o <- result.try(case settings.backend.openai {
+        Some(o) -> Ok(o)
+        None -> Error("set [openai] with a model in the config first")
+      })
+      io.println(
+        "Open this address in a browser on this machine (or forward port "
+        <> int.to_string(o.redirect_port)
+        <> " to it), sign in to ChatGPT, and allow Golem:",
+      )
+      use _ <- result.try(
+        openai_auth.login(o, fn(url) { io.println("\n" <> url <> "\n") }),
+      )
+      io.println("logged in; the tokens are in " <> o.token_file)
+      Ok(Nil)
+    }
     ["log"] -> log(db, 0)
     ["log", "--after", seq] -> log(db, int.parse(seq) |> result.unwrap(0))
     ["trace", id] ->
@@ -83,6 +102,7 @@ const usage =
   gleam run -- dev [--db PATH] [--config PATH] [--reinstall] [PLUGIN_DIR ...]
   gleam run -- vendor [--config PATH]
   gleam run -- gmail-login [--config PATH]
+  gleam run -- openai-login [--config PATH]
   gleam run -- log [--db PATH] [--after SEQ]
   gleam run -- trace [--db PATH] COMMAND_ID
   gleam run -- replay [--db PATH] PLUGIN

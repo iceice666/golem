@@ -49,6 +49,14 @@
 ////     token_file = "/home/me/golem-gmail.json"  # by gmail-login, 0600;
 ////                                  # default: $HOME/.config/golem/gmail-token.json
 ////
+////     [openai]                     # a ChatGPT plan through Sign in with
+////                                  # ChatGPT; `gleam run -- openai-login`
+////     model = "..."                # required: a model the account can use
+////     main = false                 # the main conversation uses it
+////     token_file = "/home/me/golem-openai.json"  # by openai-login, 0600;
+////                                  # default: $HOME/.config/golem/openai-token.json
+////     redirect_port = 1455         # the login's callback on 127.0.0.1
+////
 ////     [nodes]                      # the user's machines (see nix/node.nix)
 ////     run_timeout_s = 7200         # one task of a work session
 ////     [nodes.framework]            # one table per node, by its name
@@ -150,6 +158,33 @@ pub type Backend {
     model: Option(String),
     run_timeout_ms: Int,
     infer_timeout_ms: Int,
+    /// Set and logged in: `Infer` of the core itself, `Infer` with `Api`,
+    /// and with `main` the conversation plugin's runs use it.
+    openai: Option(OpenAi),
+  )
+}
+
+/// A ChatGPT plan through Sign in with ChatGPT. The addresses can be
+/// changed for tests.
+pub type OpenAi {
+  OpenAi(
+    model: String,
+    main: Bool,
+    token_file: String,
+    auth_url: String,
+    api_url: String,
+    redirect_port: Int,
+  )
+}
+
+pub fn default_openai(model: String) -> OpenAi {
+  OpenAi(
+    model:,
+    main: False,
+    token_file: home() <> "/.config/golem/openai-token.json",
+    auth_url: "https://auth.openai.com",
+    api_url: "https://api.openai.com/v1",
+    redirect_port: 1455,
   )
 }
 
@@ -168,6 +203,7 @@ pub fn default() -> Config {
       model: None,
       run_timeout_ms: 900_000,
       infer_timeout_ms: 180_000,
+      openai: None,
     ),
     http: None,
     tools: ToolServer(port: 8741, call_timeout_ms: 60_000),
@@ -316,6 +352,33 @@ pub fn parse(text: String) -> Result(Config, String) {
   let g = default_gmail()
   use client_file <- result.try(string(["gmail", "client_file"], g.client_file))
   use token_file <- result.try(string(["gmail", "token_file"], g.token_file))
+  use openai <- result.try(case tom.get_table(doc, ["openai"]) {
+    Error(tom.NotFound(_)) -> Ok(None)
+    Error(e) -> Error(bad(["openai"], e))
+    Ok(_) -> {
+      use model <- result.try(string(["openai", "model"], ""))
+      let o = default_openai(string.trim(model))
+      use token_file <- result.try(string(
+        ["openai", "token_file"],
+        o.token_file,
+      ))
+      use port <- result.try(integer(["openai", "redirect_port"], 1455))
+      use main <- result.try(case tom.get_bool(doc, ["openai", "main"]) {
+        Ok(b) -> Ok(b)
+        Error(tom.NotFound(_)) -> Ok(False)
+        Error(e) -> Error(bad(["openai", "main"], e))
+      })
+      use <- bool.guard(
+        o.model == "",
+        Error("openai.model is required: a model the ChatGPT account can use"),
+      )
+      use <- bool.guard(
+        port < 1 || port > 65_535,
+        Error("openai.redirect_port: 1 to 65535"),
+      )
+      Ok(Some(OpenAi(..o, main:, token_file:, redirect_port: port)))
+    }
+  })
   use node_s <- result.try(integer(["nodes", "run_timeout_s"], 7200))
   use <- bool.guard(
     node_s < 1 || node_s > 4_000_000,
@@ -373,6 +436,7 @@ pub fn parse(text: String) -> Result(Config, String) {
       },
       run_timeout_ms: run_s * 1000,
       infer_timeout_ms: infer_s * 1000,
+      openai:,
     ),
     http:,
   ))
@@ -399,6 +463,16 @@ pub fn describe(config: Config) -> String {
   }
   <> case config.push {
     Some(_) -> ", push on"
+    None -> ""
+  }
+  <> case b.openai {
+    Some(o) ->
+      ", openai "
+      <> o.model
+      <> case o.main {
+        True -> " (main conversation)"
+        False -> ""
+      }
     None -> ""
   }
   <> case config.test_tools {

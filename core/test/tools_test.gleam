@@ -11,7 +11,7 @@ import gleam/http/request
 import gleam/http/response
 import gleam/httpc
 import gleam/list
-import gleam/option.{Some}
+import gleam/option.{None, Some}
 import gleam/string
 import gleam/uri
 import golem
@@ -46,6 +46,7 @@ fn settings(fake: String) -> config.Config {
       workspaces: fake <> "/work",
       run_timeout_ms: 20_000,
       infer_timeout_ms: 20_000,
+      openai: None,
     ),
   )
 }

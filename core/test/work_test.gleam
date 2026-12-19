@@ -67,6 +67,7 @@ fn settings(dir: String, timeout_ms: Int) -> config.Config {
       workspaces: dir <> "/work",
       run_timeout_ms: 20_000,
       infer_timeout_ms: 20_000,
+      openai: None,
     ),
     nodes: config.Nodes(
       nodes: [config.Node("box", dir <> "/token")],

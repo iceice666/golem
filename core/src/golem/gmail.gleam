@@ -562,10 +562,18 @@ fn wait_code(
   }
 }
 
-/// Write the token so only this user can read it, at no moment readable by
-/// others: it is written in a new folder that is 0700 before the file is
-/// made, made 0600, then moved into place.
+/// Write the token so only this user can read it.
 pub fn save_token(path: String, refresh: String) -> Result(Nil, String) {
+  write_private(
+    path,
+    json.to_string(json.object([#("refresh_token", json.string(refresh))])),
+  )
+}
+
+/// Write a secret file so only this user can read it, at no moment readable
+/// by others: it is written in a new folder that is 0700 before the file is
+/// made, made 0600, then moved into place.
+pub fn write_private(path: String, text: String) -> Result(Nil, String) {
   let folder = case string.split(path, "/") |> list.reverse {
     [_] -> "."
     [_, ..up] -> list.reverse(up) |> string.join("/")
@@ -578,10 +586,7 @@ pub fn save_token(path: String, refresh: String) -> Result(Nil, String) {
     use _ <- result.try(simplifile.set_permissions_octal(tmp, 0o700))
     use _ <- result.try(simplifile.write(tmp <> "/token", ""))
     use _ <- result.try(simplifile.set_permissions_octal(tmp <> "/token", 0o600))
-    use _ <- result.try(simplifile.write(
-      tmp <> "/token",
-      json.to_string(json.object([#("refresh_token", json.string(refresh))])),
-    ))
+    use _ <- result.try(simplifile.write(tmp <> "/token", text))
     simplifile.rename(tmp <> "/token", path)
   }
   let _ = simplifile.delete(tmp)
@@ -590,6 +595,12 @@ pub fn save_token(path: String, refresh: String) -> Result(Nil, String) {
 
 /// The token file must be the user's only.
 fn private(path: String) -> Result(Nil, String) {
+  check_private(path, "Gmail is not logged in: run `gleam run -- gmail-login`")
+}
+
+/// A secret file must be the user's only. `missing` is the error when there
+/// is no file.
+pub fn check_private(path: String, missing: String) -> Result(Nil, String) {
   case simplifile.file_info(path) {
     Ok(info) ->
       case int.bitwise_and(info.mode, 0o077) {
@@ -600,7 +611,7 @@ fn private(path: String) -> Result(Nil, String) {
             <> " can be read by others; run `chmod 600` on it, or log in again",
           )
       }
-    Error(_) -> Error("Gmail is not logged in: run `gleam run -- gmail-login`")
+    Error(_) -> Error(missing)
   }
 }
 
