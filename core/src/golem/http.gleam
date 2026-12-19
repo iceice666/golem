@@ -364,7 +364,10 @@ fn html(status: Int, body: String) -> Response(String) {
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   )
   |> response.set_header("cache-control", "no-store")
-  |> response.set_header("referrer-policy", "no-referrer")
+  // With `no-referrer` a browser sends `Origin: null` with a form, which
+  // `same_site` refuses. `same-origin` keeps the origin on Golem's own
+  // forms and sends no referrer anywhere else.
+  |> response.set_header("referrer-policy", "same-origin")
   |> response.set_body(body)
 }
 
