@@ -21,7 +21,7 @@ pub fn page(shown: List(memory.Shown), error: Option(String)) -> String {
   cards.shell(
     "Golem 記憶",
     error_html
-      <> "<p><a href=/>卡片</a></p><h2>記憶</h2><p class=meta>你在這裡改的立刻生效。條目一句話、200 字以內，不放 email 和網址；人的地址放在「地址」。合併：勾選同一個主題、同一種、同一個來源的條目，寫一句新的。</p>"
+      <> "<p><a href=/>卡片</a> · <a href=/sessions>工作階段</a> · <a href=/views>畫面</a></p><h2>記憶</h2><p class=meta>你在這裡改的立刻生效。條目一句話、200 字以內，不放 email 和網址；人的地址放在「地址」。合併：勾選同一個主題、同一種、同一個來源的條目，寫一句新的。</p>"
       <> subjects
       <> "<h3>新的主題</h3><form method=post action=/memory/subject>"
       <> "<select name=kind><option value=person>人</option><option value=project>專案</option></select> "

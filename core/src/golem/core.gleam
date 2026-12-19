@@ -12,6 +12,7 @@
 //// process, which handles its events one at a time, in log order.
 
 import gleam/bit_array
+import gleam/bool
 import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
@@ -179,6 +180,15 @@ pub opaque type Message {
     reply: Subject(Result(String, String)),
   )
   Versions(reply: Subject(List(#(String, String))))
+  /// The loaded plugins that have a view.
+  Views(reply: Subject(List(String)))
+  ViewOf(plugin: String, reply: Subject(Result(Viewed, String)))
+  ViewAction(
+    plugin: String,
+    action: String,
+    value: Value,
+    reply: Subject(Result(Int, String)),
+  )
   MemoryShown(reply: Subject(List(memory.Shown)))
   MemoryView(subject: String, reply: Subject(Result(String, String)))
   MemoryEdit(edit: memory.Edit, reply: Subject(Result(Nil, String)))
@@ -360,6 +370,12 @@ pub type WorkRequest {
 pub type Core =
   Subject(Message)
 
+/// What a plugin's view is drawn from: its module, its committed state, and
+/// the last event that state includes.
+pub type Viewed {
+  Viewed(module: wasm.ModuleHash, state: String, last_event: Int)
+}
+
 // -------------------------------------------------------------------- API
 
 /// Open the store at `path`, load every installed plugin, and recover from
@@ -430,6 +446,62 @@ pub fn roll_back(
 /// The loaded plugins and their versions.
 pub fn versions(core: Core) -> List(#(String, String)) {
   process.call(core, 10_000, Versions)
+}
+
+/// The loaded plugins that have a view, by name.
+pub fn views(core: Core) -> List(String) {
+  process.call(core, 10_000, Views)
+}
+
+/// A plugin's view as HTML. The module runs in the caller's process, not in
+/// the core's.
+pub fn view(core: Core, plugin: String) -> Result(String, String) {
+  use viewed <- result.try(process.call(core, 10_000, ViewOf(plugin, _)))
+  runtime.view(viewed.module, viewed.state)
+}
+
+/// The user pressed something with `data-action` in a plugin's view, or sent
+/// a form there. Becomes a `UserAction` for that plugin. Returns the event.
+pub fn view_action(
+  core: Core,
+  plugin: String,
+  action: String,
+  value: Value,
+) -> Result(Int, String) {
+  process.call(core, 10_000, ViewAction(plugin, action, value, _))
+}
+
+/// Wait until `plugin` has run `event` (well or not), for at most `ms`.
+/// Never fails: a busy core or a plugin that went away gives `False`.
+pub fn wait_ran(core: Core, plugin: String, event: Int, ms: Int) -> Bool {
+  wait_until(core, plugin, event, now_ms() + ms)
+}
+
+/// A reply that comes after the wait gave up stays in the caller's mailbox
+/// until that process ends; nothing reads it.
+fn wait_until(core: Core, plugin: String, event: Int, deadline: Int) -> Bool {
+  let left = deadline - now_ms()
+  let reply = process.new_subject()
+  process.send(core, ViewOf(plugin, reply))
+  case process.receive(reply, int.max(left, 1)) {
+    Ok(Ok(viewed)) if viewed.last_event >= event -> True
+    Ok(Ok(_)) if left > 50 -> {
+      process.sleep(50)
+      wait_until(core, plugin, event, deadline)
+    }
+    _ -> False
+  }
+}
+
+type TimeUnit {
+  Millisecond
+}
+
+@external(erlang, "erlang", "monotonic_time")
+fn monotonic_time(unit: TimeUnit) -> Int
+
+fn now_ms() -> Int {
+  monotonic_time(Millisecond)
 }
 
 /// Text that goes with open cards but is not part of them: a shadow's
@@ -799,6 +871,48 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
 
+    Views(reply) -> {
+      process.send(
+        reply,
+        dict.values(state.plugins)
+          |> list.filter(fn(l) { wasm.has_export(l.row.module, "golem_view") })
+          |> list.map(fn(l) { l.row.name })
+          |> list.sort(string.compare),
+      )
+      actor.continue(state)
+    }
+
+    ViewOf(plugin, reply) -> {
+      process.send(reply, viewed(state, plugin))
+      actor.continue(state)
+    }
+
+    ViewAction(plugin, action, value, reply) -> {
+      let checked = {
+        use _ <- result.try(viewed(state, plugin))
+        use <- bool.guard(
+          action == "" || string.length(action) > 100,
+          Error("the action must be 1 to 100 characters"),
+        )
+        Ok(Nil)
+      }
+      case checked {
+        Error(e) -> process.send(reply, Error(e))
+        Ok(Nil) -> {
+          let event =
+            ingest(
+              state,
+              primitive.UserAction(primitive.FromView(action), value),
+              None,
+              primitive.FromUser,
+              To(plugin),
+            )
+          process.send(reply, Ok(event.id))
+        }
+      }
+      actor.continue(state)
+    }
+
     Seen(commands, reply) -> {
       list.each(commands, store.release_one(state.store, _))
       process.send(reply, Nil)
@@ -988,6 +1102,17 @@ fn do_install(
 }
 
 // ------------------------------------------------------------------ events
+
+fn viewed(state: State, plugin: String) -> Result(Viewed, String) {
+  case dict.get(state.plugins, plugin) {
+    Error(Nil) -> Error(plugin <> " is not loaded")
+    Ok(l) ->
+      case wasm.has_export(l.row.module, "golem_view") {
+        False -> Error(plugin <> " has no view")
+        True -> Ok(Viewed(l.row.module, l.row.state, l.row.last_event))
+      }
+  }
+}
 
 fn targets(state: State, body: EventBody, target: Target) -> List(String) {
   case target {

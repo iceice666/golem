@@ -13,9 +13,15 @@
 //// | `GET /sessions` | topics, work sessions and nodes                      |
 //// | `POST /sessions/<what>` | the user starts or stops a task, sets a topic  |
 //// | `GET /node`    | a node's WebSocket (`golem/work`); its own token      |
+//// | `GET /views`   | the plugins that have a view                          |
+//// | `GET /view/<plugin>` | its view in a sandboxed iframe (see `view_page`) |
+//// | `GET /view/<plugin>/frame` | the view itself, inside the iframe       |
+//// | `POST /view/<plugin>/act` | form `action`, `value` (JSON): a `UserAction` |
 ////
-//// The page has no script, escapes every text, and sends a CSP that loads
-//// nothing from anywhere. A POST with an `Origin` from another site is
+//// The pages have no script, escape every text, and send a CSP that loads
+//// nothing from anywhere. The one exception is a view's outer page: it has
+//// the core's own script, allowed by a nonce, which reports what was pressed
+//// in the view. A POST with an `Origin` from another site is
 //// refused.
 ////
 //// The body is `application/x-www-form-urlencoded`, with the fields of the Web
@@ -54,6 +60,8 @@ import golem/core
 import golem/memory
 import golem/memory_page
 import golem/primitive
+import golem/value
+import golem/view_page
 import golem/work
 import golem/work_page
 import mist
@@ -314,6 +322,78 @@ fn page_route(
             Error(e) -> work_page(c, Some(e), 409)
           }
         }
+      }
+    http.Get, ["views"] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True -> html(200, view_page.list_page(core.views(c)))
+      }
+    http.Get, ["view", plugin] ->
+      case logged_in(req, token) {
+        False -> html(401, cards.login_page(Some("請先登入")))
+        True ->
+          case list.contains(core.views(c), plugin) {
+            False -> answer(404, "no such view")
+            True -> {
+              let nonce = random_id()
+              html(200, view_page.page(plugin, nonce))
+              |> response.set_header(
+                "content-security-policy",
+                "default-src 'none'; script-src 'nonce-"
+                  <> nonce
+                  <> "'; style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+              )
+            }
+          }
+      }
+    http.Get, ["view", plugin, "frame"] ->
+      case logged_in(req, token), request.get_header(req, "sec-fetch-dest") {
+        False, _ -> answer(401, "log in first")
+        // A browser says what the request is for. The view is only shown
+        // inside its page's iframe, where the page's CSP keeps it in.
+        True, Ok(dest) if dest != "iframe" ->
+          answer(403, "a view is only shown in its page")
+        True, _ ->
+          case list.contains(core.views(c), plugin) {
+            False -> answer(404, "no such view")
+            True ->
+              html(200, view_page.frame(core.view(c, plugin)))
+              |> response.set_header(
+                "content-security-policy",
+                "sandbox allow-same-origin allow-forms; default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; frame-ancestors 'self'; base-uri 'none'",
+              )
+              |> response.set_header("x-dns-prefetch-control", "off")
+          }
+      }
+    http.Post, ["view", plugin, "act"] ->
+      case logged_in(req, token) {
+        False -> answer(401, "log in first")
+        True ->
+          case
+            list.contains(core.views(c), plugin),
+            json.parse(field(form, "value"), value.decoder())
+          {
+            False, _ -> answer(404, "no such view")
+            True, Error(_) -> answer(400, "value must be JSON")
+            True, Ok(v) ->
+              case core.view_action(c, plugin, field(form, "action"), v) {
+                Error(e) -> answer(409, e)
+                Ok(event) -> {
+                  let ran = core.wait_ran(c, plugin, event, 5000)
+                  response.new(200)
+                  |> response.set_header("content-type", "application/json")
+                  |> response.set_header("cache-control", "no-store")
+                  |> response.set_body(
+                    json.to_string(
+                      json.object([
+                        #("event", json.int(event)),
+                        #("ran", json.bool(ran)),
+                      ]),
+                    ),
+                  )
+                }
+              }
+          }
       }
     _, _ -> answer(404, "not found")
   }

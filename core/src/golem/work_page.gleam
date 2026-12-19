@@ -13,7 +13,7 @@ pub fn page(overview: String, error: Option(String)) -> String {
   cards.shell(
     "Golem 工作階段",
     error_html
-      <> "<p><a href=/>卡片</a> · <a href=/memory>記憶</a></p><h2>工作階段</h2>"
+      <> "<p><a href=/>卡片</a> · <a href=/memory>記憶</a> · <a href=/views>畫面</a></p><h2>工作階段</h2>"
       <> "<pre>"
       <> escape(overview)
       <> "</pre>"

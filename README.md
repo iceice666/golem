@@ -2,7 +2,7 @@
 
 個人助理。核心用 Gleam 寫，功能是跑在 WASM 裡的 plugin。規格見「Golem 規格 v2：核心、primitive 與 plugin」。
 
-目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**、**第 4 步：修改流程**、**第 5 步：記憶和第一個 connector（Gmail，唯讀）**，和**第 6 步：節點和工作階段**。
+目前完成第一版實作順序的**第 1 步：事件紀錄、核心迴圈和 WASM 的執行**、**第 2 步：RunAgent、Infer 和對話 plugin**、**第 3 步：工具伺服器和閘門**、**第 4 步：修改流程**、**第 5 步：記憶和第一個 connector（Gmail，唯讀）**，**第 6 步：節點和工作階段**，和**第 7 步：畫面（view 和沙盒的 iframe）**。
 
 ## 資料夾
 
@@ -145,6 +145,17 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
   - 工作階段的使用者要自己登入一次 `claude`：`sudo -u golem-session -H claude login`。
   - token 還是可能被偷（例如從部署的機器上）。拿到 token 的人可以冒充這台機器連上來，這時核心會說「從新的連線連上，舊的連線關掉了」並留紀錄；真的節點不在線時，冒充的連線不會有通知。
 
+## 第 7 步做了什麼
+
+- **頁面**（`view_page.gleam`、`http.gleam`）：`/views` 列出有畫面的 plugin，`/view/<plugin>` 把它的畫面放在 iframe 裡。plugin 的 `view` 在 HTTP 的 process 裡跑，不佔核心的迴圈；用的是它已經存下的狀態。`view` 出錯時，iframe 裡顯示原因。
+- **沙盒**：iframe 是 `sandbox="allow-same-origin allow-forms"`，畫面裡的 script（包括 `onclick` 這類屬性）都不會跑。畫面自己的回應另外帶 CSP：只載入 `data:` 的圖片和它自己的 inline CSS，不能連網路，遠端圖片和 CSS 的 `url()` 都不載入，表單送不出去（`form-action 'none'`），而且再 sandbox 一次。外層頁面的 `frame-src 'self'` 讓 iframe 不能跳到別的網站。`<a>`、`<area>`、`<meta>`、`<link>`、`<base>`、`<template>`、`<math>` 和嵌入別的文件的標籤（`<iframe>`、`<object>` 等）會被改成文字，所以畫面裡沒有連結、不能用 refresh 跳走、不能叫瀏覽器查網域名稱，也沒有 shadow root 或內層的 frame。畫面只在 iframe 裡給（看瀏覽器送的 `Sec-Fetch-Dest`），不能單獨打開；瀏覽器只對 HTTPS 和 localhost 送這個 header，用一般的 HTTP 從別的名字連時這個檢查沒有作用。
+- **按鈕和表單**：外層頁面有一段核心自己的 script，用每次不同的 nonce 放行，只有它能跑。它在 iframe 裡接收：
+  - 按下帶 `data-action` 的元素：送出那個 action，值是 `data-value`（是 JSON 就當 JSON，不是就當文字，沒有就是 `null`）；
+  - 送出表單：action 取送出的按鈕或表單上的 `data-action`，值是表單欄位組成的物件（同一個名字出現多次就是 list）。密碼欄位一律不送，因為瀏覽器可能幫它填上 Golem 的登入 token。
+  核心把它變成那個 plugin 的 `UserAction`（來源 `View`，`FromUser`），等 plugin 跑完（最多 5 秒）再重新載入畫面；載入完之前再按不會送出。script 只透過外層頁面自己的 prototype 碰畫面裡的東西，所以畫面用同名的元素蓋掉 `addEventListener` 這類屬性也沒用（DOM clobbering）；iframe 顯示的不是這個 plugin 的畫面時，它會換回來，不會接收那一頁的點擊。
+- **例子**：`homework` 的畫面每一項有「做完了」的按鈕（`done`，值 `{"index": n, "title": …}`；那個位置的標題對不上就不動，所以舊的畫面不會刪錯項目），下面有新增作業的表單（`add`，標題最多 200 字）。有期限的作業在到期前按了「做完了」，到期時就不再提醒；之後新增同名、有期限的作業照樣會提醒。
+- **順便修的 bug**：頁面原本送 `Referrer-Policy: no-referrer`，瀏覽器因此在表單送出時帶 `Origin: null`，被同站檢查擋下，在 Chromium 上連登入都不行。改成 `same-origin`。
+
 ## 我自己決定、規格沒寫清楚的地方
 
 請看過，不對就改。
@@ -241,6 +252,13 @@ Shell 裡還有 `:cards`（在等你的卡片）、`:answer <卡片> <選項>`�
 75. **macOS 的限制比較鬆**：nix-darwin 沒有 systemd 那樣的檔案系統沙盒。節點的 OS 使用者讀得到所有「其他人可讀」的檔案，包括資料夾上層（例如你的 home）裡的；只有寫入被限制在 ACL 給的資料夾裡。NixOS 上 `/home` 被換掉，但 `/home` 以外「其他人可讀」的檔案一樣讀得到。
 76. **工作階段和節點用不同的 OS 使用者**：和 `nix/sandbox.nix` 一樣用 sudo 加固定的 wrapper，不讓節點用 root 或 capability 自己換使用者：節點的程式不需要任何特權，sudo 規則也只允許兩個固定的程式。代價是 NixOS 上 unit 不能用 `NoNewPrivileges`（工作階段用 `setpriv` 自己補上）。停程式的程式用 root 跑：若用 `golem-session` 跑，工作階段可以讓它停住，連帶卡住節點。「全部停掉」會停掉 `golem-session` 的所有程式，所以那個使用者不要拿來做別的事。設定裡沒有 `runner` 時（例如測試），工作階段和節點是同一個使用者。
 
+第 7 步：
+
+77. **畫面用同源的 iframe，外層有一小段 script**：規格留到這一步才決定用同源的 iframe 還是 shadow DOM。你選了同源的 iframe 加一小段 script。這是 Golem 的頁面裡唯一的 script，用 nonce 放行。iframe 沒有 `allow-scripts`，所以同源也不會讓畫面跑 script。`allow-forms` 只是為了讓表單觸發 `submit` 事件給外層的 script 接；真的送出由 CSP 擋下。
+78. **按鈕和表單的值**：規格只說按下帶 `data-action` 的元素、表單送出時送 `UserAction`。這裡定成：值來自 `data-value`（JSON 或文字）或表單欄位組成的物件。action 最多 100 個字。plugin 不用在宣告裡訂閱 `UserAction`，和卡片的回答一樣直接送給它。
+79. **按了之後等 plugin 跑完**：最多等 5 秒，然後重新載入畫面。超過 5 秒、或核心忙到沒回答，就提示「還在處理」；連線斷掉時提示「不知道送出了沒有」並重新載入，讓你先看現在的狀態再按。`update` 出錯時畫面不會變，原因照樣在 shell 和事件紀錄裡。等待途中 plugin 被退回或重新安裝時，可能顯示成「跑完了」但那個動作沒有生效（退回時會開卡片問要不要「重送」那些事件）。
+80. **畫面的內容由 plugin 跳脫**：核心不清理 plugin 回傳的 HTML，只靠沙盒和 CSP 限制它能做的事。plugin 把不可信的文字不跳脫就放進畫面時，那段文字能改畫面的樣子（例如做出假的按鈕），但送出的 action 只會到這個 plugin，而且是 `View` 來源的 `UserAction`，不能回答卡片。plugin 要自己檢查 `source`，會刪東西或對外的動作不要只憑畫面上的一按就做。
+
 ## 下一步
 
-第 7 步：畫面（view 和沙盒的 iframe）。
+第 8 步：Codex 後端。

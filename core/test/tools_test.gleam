@@ -13,6 +13,7 @@ import gleam/httpc
 import gleam/list
 import gleam/option.{Some}
 import gleam/string
+import gleam/uri
 import golem
 import golem/cards
 import golem/config
@@ -24,6 +25,7 @@ import golem/primitive
 import golem/store
 import golem/toolserver
 import golem/value
+import golem/view_page
 import mist
 import simplifile
 
@@ -736,4 +738,140 @@ pub fn cards_page_test() {
   assert ok.status == 303
   assert told(env.notices) == "卡片 " <> card.id <> " 的回答：好"
   core.stop(env.c)
+}
+
+pub fn views_page_test() {
+  let env = start("views", [#("echo", as_is), #("homework", as_is)])
+  let token = "a-token-of-twenty-chars"
+  let call = fn(method, path, headers, body) {
+    request.new()
+    |> request.set_method(method)
+    |> request.set_path(path)
+    |> list.fold(headers, _, fn(req, h: #(String, String)) {
+      request.set_header(req, h.0, h.1)
+    })
+    |> request.set_body(bit_array.from_string(body))
+    |> golem_http.handle(env.c, token, _)
+  }
+  let login = call(http.Post, "/login", [], "token=" <> token)
+  let assert Ok(cookie) = response.get_header(login, "set-cookie")
+  let assert [pair, ..] = string.split(cookie, ";")
+  let me = [#("cookie", pair)]
+  let act = fn(plugin, action, v) {
+    call(
+      http.Post,
+      "/view/" <> plugin <> "/act",
+      me,
+      uri.query_to_string([#("action", action), #("value", v)]),
+    )
+  }
+
+  // Logged out: nothing.
+  assert call(http.Get, "/views", [], "").status == 401
+  assert call(http.Get, "/view/homework/frame", [], "").status == 401
+  assert call(http.Post, "/view/homework/act", [], "action=add&value=1").status
+    == 401
+
+  let list_page = call(http.Get, "/views", me, "")
+  assert string.contains(list_page.body, "href=\"/view/homework\"")
+  assert !string.contains(list_page.body, "/view/echo")
+  assert call(http.Get, "/view/nobody", me, "").status == 404
+  assert call(http.Get, "/view/echo", me, "").status == 404
+
+  // The outer page: a sandboxed iframe, and one script with a fresh nonce.
+  let outer = call(http.Get, "/view/homework", me, "")
+  assert outer.status == 200
+  assert string.contains(
+    outer.body,
+    "sandbox=\"allow-same-origin allow-forms\"",
+  )
+  assert !string.contains(outer.body, "allow-scripts")
+  let assert Ok(csp) = response.get_header(outer, "content-security-policy")
+  let assert [_, rest] = string.split(csp, "script-src 'nonce-")
+  let assert [nonce, ..] = string.split(rest, "'")
+  assert string.contains(outer.body, "<script nonce=\"" <> nonce <> "\">")
+  assert string.contains(csp, "frame-ancestors 'none'")
+  let again = call(http.Get, "/view/homework", me, "")
+  assert again.body != outer.body
+
+  // The view: added by a form, escaped by the plugin.
+  let added = act("homework", "add", "{\"title\":\"<b>報告</b>\"}")
+  assert added.status == 200
+  assert string.contains(added.body, "\"ran\":true")
+  let frame = call(http.Get, "/view/homework/frame", me, "")
+  assert string.contains(frame.body, "&lt;b&gt;報告&lt;/b&gt;")
+  assert string.contains(frame.body, "data-action=\"done\"")
+  let assert Ok(fcsp) = response.get_header(frame, "content-security-policy")
+  assert string.starts_with(fcsp, "sandbox allow-same-origin allow-forms;")
+  assert string.contains(fcsp, "form-action 'none'")
+  assert string.contains(fcsp, "frame-ancestors 'self'")
+  assert !string.contains(fcsp, "script-src")
+
+  // A button: done with the first item.
+  // A stale position (another title there) does nothing.
+  assert act("homework", "done", "{\"index\":0,\"title\":\"x\"}").status == 200
+  let frame = call(http.Get, "/view/homework/frame", me, "")
+  assert string.contains(frame.body, "報告")
+  assert act("homework", "done", "{\"index\":0,\"title\":\"<b>報告</b>\"}").status
+    == 200
+  let frame = call(http.Get, "/view/homework/frame", me, "")
+  assert !string.contains(frame.body, "報告")
+
+  // Refused: not JSON, no action, a plugin that is not loaded, another site.
+  assert act("homework", "add", "not json").status == 400
+  assert act("homework", "", "null").status == 409
+  assert act("homework", string.repeat("a", 101), "null").status == 409
+  assert act("nobody", "add", "null").status == 404
+  assert act("echo", "x", "null").status == 404
+  assert call(http.Get, "/view/nobody/frame", me, "").status == 404
+  // Opened on its own (not in its page's iframe): refused.
+  let alone =
+    call(
+      http.Get,
+      "/view/homework/frame",
+      [#("sec-fetch-dest", "document"), ..me],
+      "",
+    )
+  assert alone.status == 403
+  let framed =
+    call(
+      http.Get,
+      "/view/homework/frame",
+      [#("sec-fetch-dest", "iframe"), ..me],
+      "",
+    )
+  assert framed.status == 200
+  let evil =
+    call(
+      http.Post,
+      "/view/homework/act",
+      [#("origin", "https://evil.example"), #("host", "127.0.0.1:8740"), ..me],
+      "action=add&value=%7B%7D",
+    )
+  assert evil.status == 403
+  core.stop(env.c)
+}
+
+pub fn a_view_cannot_refresh_link_or_embed_test() {
+  let html =
+    view_page.frame(Ok(
+      "<META http-equiv=refresh content=\"0;url=https://evil.example\"><LINK rel=dns-prefetch href=//x.evil.example><a href=https://evil.example>a</a><AREA href=/x><template shadowrootmode=open><iframe srcdoc=x></iframe><object data=x></object><embed src=x><base href=/><math href=x></math><p>ok</p><metal><abbr>x</abbr><form data-action=go><button>go</button></form>",
+    ))
+  let low = string.lowercase(html)
+  list.each(
+    [
+      "<meta http-equiv", "<link", "<a ", "<area", "<template", "<iframe",
+      "<object", "<embed", "<base", "<math",
+    ],
+    fn(tag) {
+      assert !string.contains(low, tag)
+    },
+  )
+  assert string.contains(html, "&lt;META http-equiv")
+  assert string.contains(html, "&lt;a href")
+  assert string.contains(
+    html,
+    "<p>ok</p><metal><abbr>x</abbr><form data-action=go><button>go</button></form>",
+  )
+  assert string.contains(view_page.frame(Error("<x>")), "&lt;x&gt;")
 }

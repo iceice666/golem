@@ -390,7 +390,12 @@ pub fn page(
   }
   shell(
     "Golem",
-    error_html <> held_html <> "<h2>在等你的卡片</h2>" <> cards_html <> plugins_html,
+    "<p><a href=/memory>記憶</a> · <a href=/sessions>工作階段</a> · <a href=/views>畫面</a></p>"
+      <> error_html
+      <> held_html
+      <> "<h2>在等你的卡片</h2>"
+      <> cards_html
+      <> plugins_html,
   )
 }
 
